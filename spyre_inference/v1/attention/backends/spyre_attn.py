@@ -58,6 +58,7 @@ from spyre_inference.v1.attention.ops.batched_decode import (
 from spyre_inference.v1.attention.ops.layout import (
     INT32_ELEMS_PER_STICK,
     head_major_kv_layout,
+    qfp8wt_k_layout,
     temporary_chunk_major_page_index_layout,
 )
 from spyre_inference.v1.attention.ops.page_attn_prefill import (
@@ -65,6 +66,7 @@ from spyre_inference.v1.attention.ops.page_attn_prefill import (
 )
 from spyre_inference.v1.attention.ops.reshape_and_cache import (
     reshape_and_cache_kernel,
+    reshape_and_cache_wt_kernel,
 )
 from spyre_inference.v1.attention.spyre_attn_bucketer import (
     BatchedDecodePlan,
@@ -338,6 +340,7 @@ compile_guard.watch(page_attn_prefill, "page attention prefill kernel")
 compile_guard.watch(batched_decode, "batched decode kernel")
 compile_guard.watch(_scatter_rows_kernel, "grouped decode store")
 compile_guard.watch(reshape_and_cache_kernel, "reshape_and_cache kernel")
+compile_guard.watch(reshape_and_cache_wt_kernel, "reshape_and_cache QFP8WT kernel")
 
 # Stored as float8_e4m3fn with one per-tensor (k_scale, v_scale) pair per layer.
 FP8_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
@@ -1532,8 +1535,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
     """Online-softmax paged attention over a ``[num_blocks, KV, block_size, D]`` cache.
 
     Pages are read by indirect access, indexing the dense tensor with a device-resident
-    page index. A float8 cache stores ``K / k_scale`` and ``V / v_scale``, dequantized on
-    read.
+    page index. A float8 cache stores ``K / k_scale`` and ``V / v_scale``, and attention
+    over it runs Q·Kᵀ on FP8 tensors, and P·V too unless SPYRE_FP8_ATTN_FP16_PV is set
+    (see ``custom_ops/fp8_matmul.py``).
 
     The KV store and the attention kernels are always compiled, under --enforce-eager
     too: the page gather is a 2-D subscript, and eager aten.index takes only a single
@@ -1614,10 +1618,19 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
 
         # At construction: forward() runs past a custom-op boundary that loses the config.
         self.block_size: int = get_current_vllm_config().cache_config.block_size
+        # FP8 Q·Kᵀ reads its K page as QFP8WT, whose block_size columns must fill float8
+        # sticks; a 64-wide page lowers to garbage, so such a cache computes in fp16. The
+        # K cache is QFP8WT exactly when fp8_qk is on (_k_pages_qfp8wt).
+        self.fp8_qk = self.kv_cache_fp8 and self.block_size % 128 == 0
+        self.fp8_pv = self.fp8_qk and not envs.SPYRE_FP8_ATTN_FP16_PV
+        # Bounds the blocks one step's K store rewrites (kv_write_index).
+        self._max_num_seqs: int = get_current_vllm_config().scheduler_config.max_num_seqs
+        self._wt_eyes: dict[torch.device, torch.Tensor] = {}
 
         # Always compiled: eager index_copy_ rejects an int32 index and falls
         # back to CPU with an int64 one.
         self._reshape_fn = torch.compile(reshape_and_cache_kernel, dynamic=False)
+        self._reshape_wt_fn = torch.compile(reshape_and_cache_wt_kernel, dynamic=False)
         self._decode_fn = _batched_decode_compiled
 
         self._kv_slots: SpyrePagedKVCache | None = None
@@ -2033,12 +2046,16 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         cls, num_blocks: int, spec: AttentionSpec, device: torch.device
     ) -> SpyrePagedKVCache:
         """Allocate the paged K/V tensors in the layout this impl's kernels read."""
-        dtype, shape, layout = cls._page_geometry(num_blocks, spec)
 
-        def _zeroed():
+        def _zeroed(key: bool):
+            dtype, shape, layout = cls._page_geometry(num_blocks, spec, key=key)
+            if layout.element_arrangement.name == "QFP8WT":
+                from torch_spyre.model_utils import zeros_qfp8wt
+
+                return zeros_qfp8wt(shape, device)
             return torch.empty(shape, dtype=dtype, device=device, device_layout=layout).zero_()  # ty: ignore[no-matching-overload]
 
-        return SpyrePagedKVCache(_zeroed(), _zeroed())
+        return SpyrePagedKVCache(_zeroed(key=True), _zeroed(key=False))
 
     @classmethod
     def view_pages(
@@ -2055,10 +2072,9 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             get_spyre_tensor_layout,
         )
 
-        dtype, shape, layout = cls._page_geometry(num_blocks, spec)
-        stride = torch.empty(shape, device="meta").stride()
-
-        def _view(base: torch.Tensor) -> torch.Tensor:
+        def _view(base: torch.Tensor, key: bool) -> torch.Tensor:
+            dtype, shape, layout = cls._page_geometry(num_blocks, spec, key=key)
+            stride = torch.empty(shape, device="meta").stride()
             have = get_device_size_in_bytes(get_spyre_tensor_layout(base))
             need = get_device_size_in_bytes(layout)
             if base.dtype != dtype or have != need:
@@ -2069,18 +2085,25 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             return as_strided_with_layout(base, shape, stride, 0, layout)
 
         return SpyrePagedKVCache(
-            k_pages=_view(pages.k_pages),
-            v_pages=_view(pages.v_pages),
+            k_pages=_view(pages.k_pages, key=True),
+            v_pages=_view(pages.v_pages, key=False),
         )
 
     @staticmethod
-    def _page_geometry(num_blocks: int, spec: AttentionSpec):
+    def _k_pages_qfp8wt(spec: AttentionSpec) -> bool:
+        """Whether K pages are QFP8WT ``[num_blocks, KV, D, block_size]``: a float8 cache
+        whose block_size fills float8 sticks, the impl's fp8_qk condition."""
+        return spec.dtype == torch.uint8 and spec.block_size % 128 == 0
+
+    @classmethod
+    def _page_geometry(cls, num_blocks: int, spec: AttentionSpec, key: bool = False):
         # Upstream sizes an fp8 cache as uint8 bytes; the pages hold e4m3 values.
         dtype = torch.float8_e4m3fn if spec.dtype == torch.uint8 else spec.dtype
-        layout = head_major_kv_layout(
-            num_blocks * spec.num_kv_heads, spec.block_size, spec.head_size, dtype
-        )
-        return dtype, (num_blocks, spec.num_kv_heads, spec.block_size, spec.head_size), layout
+        kv, bs, d = spec.num_kv_heads, spec.block_size, spec.head_size
+        if key and cls._k_pages_qfp8wt(spec):
+            return dtype, (num_blocks, kv, d, bs), qfp8wt_k_layout(num_blocks, kv, d, bs)
+        layout = head_major_kv_layout(num_blocks * kv, bs, d, dtype)
+        return dtype, (num_blocks, kv, bs, d), layout
 
     def _kernel_kv_scales(self) -> tuple[float | None, float | None]:
         """The (k_scale, v_scale) store arguments; both None for a model-dtype cache."""
@@ -2110,10 +2133,44 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         tokens past it -- a short-token test passes while long prefill corrupts.
         """
         block = torch.div(slot_mapping, self.block_size, rounding_mode="floor")
-        base = block * self.num_kv_heads * self.block_size + slot_mapping % self.block_size
-        return [
+        offset = slot_mapping % self.block_size
+        base = block * self.num_kv_heads * self.block_size + offset
+        rows = [
             convert(base + h * self.block_size, device=device) for h in range(self.num_kv_heads)
         ]
+        if not self.fp8_qk:
+            return rows
+        return (rows, *self._k_block_write(block, offset, device))
+
+    def _k_block_write(
+        self, block: torch.Tensor, offset: torch.Tensor, device: torch.device
+    ) -> tuple[torch.Tensor, ...]:
+        """reshape_and_cache_wt_kernel's K arguments: the [NB] blocks this step rewrites,
+        each token's row among their NB * block_size token rows, and the [D, D] identity.
+
+        NB depends only on the token count, so the store compiles once per token bucket:
+        T tokens touch at most T // block_size + max_num_seqs distinct blocks (each
+        sequence adds at most one partial block). Padding repeats the null block.
+        """
+        num_tokens = block.shape[0]
+        nb = min(num_tokens, num_tokens // self.block_size + self._max_num_seqs)
+        uniq, slot = torch.unique(block, sorted=True, return_inverse=True)
+        assert uniq.numel() <= nb, (uniq.numel(), nb)
+        blocks = torch.zeros(nb, dtype=block.dtype)
+        blocks[: uniq.numel()] = uniq
+        token_rows = slot * self.block_size + offset
+        return (
+            convert(blocks, device=device),
+            convert(token_rows.to(block.dtype), device=device),
+            self._wt_eye(device),
+        )
+
+    def _wt_eye(self, device: torch.device) -> torch.Tensor:
+        """The K store's [D, D] identity on ``device``, made once."""
+        if device not in self._wt_eyes:
+            eye = torch.eye(self.head_size, dtype=self.model_dtype)
+            self._wt_eyes[device] = convert(eye, device=device)
+        return self._wt_eyes[device]
 
     def kv_slot_views(self, kv_cache: SpyrePagedKVCache) -> SpyrePagedKVCache:
         """One row per (block, kv_head, token), which is what ``kv_write_index`` indexes.
@@ -2123,8 +2180,10 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         """
         if self._kv_slots is None:
             k_pages, v_pages = kv_cache
-            shape = (-1, k_pages.shape[3])
-            self._kv_slots = SpyrePagedKVCache(k_pages.view(shape), v_pages.view(shape))
+            shape = (-1, v_pages.shape[3])
+            # A QFP8WT K cache is written whole blocks at a time, through no view.
+            k_rows = k_pages if self.fp8_qk else k_pages.view(shape)
+            self._kv_slots = SpyrePagedKVCache(k_rows, v_pages.view(shape))
         return self._kv_slots
 
     def prepare_kv_scales(self, layer: AttentionLayer | None) -> None:
@@ -2157,6 +2216,11 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
         )
         k_rows, v_rows = self.kv_slot_views(kv_cache)
         k_scale, v_scale = self._kernel_kv_scales()
+        if self.fp8_qk:
+            self._reshape_wt_fn(
+                key, value, k_rows, v_rows, *slot_mapping, k_scale=k_scale, v_scale=v_scale
+            )
+            return k_rows
         self._reshape_fn(key, value, k_rows, v_rows, slot_mapping, k_scale=k_scale, v_scale=v_scale)
         # Only k_rows is returned; Inductor fuses the stores into one kernel, so
         # ordering the read after it covers the V write too.
@@ -2343,6 +2407,8 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             logits_soft_cap=self.logits_soft_cap,
             out=out,
             v_scale=v_scale,
+            fp8_qk=self.fp8_qk,
+            fp8_pv=self.fp8_pv,
             sinks=self._device_sinks(query_dev.device),
         )
 
@@ -2411,6 +2477,8 @@ class SpyreAttentionImpl(AttentionImpl[SpyreAttentionMetadata]):
             logits_soft_cap=self.logits_soft_cap,
             out=out,
             v_scale=v_scale,
+            fp8_qk=self.fp8_qk,
+            fp8_pv=self.fp8_pv,
             sinks=self._device_sinks(query.device),
             page_group=_prefill_page_group_for_range(page_range, self.num_heads, self.head_size)
             if page_range is not None

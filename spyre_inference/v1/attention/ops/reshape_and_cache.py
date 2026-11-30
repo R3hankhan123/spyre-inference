@@ -50,3 +50,41 @@ def reshape_and_cache_kernel(key, value, k_rows, v_rows, row_index, *, k_scale=N
     for h, idx in enumerate(row_index):
         k_rows.index_copy_(0, idx, key[:, h])
         v_rows.index_copy_(0, idx, value[:, h])
+
+
+def reshape_and_cache_wt_kernel(
+    key, value, k_pages, v_rows, v_index, blocks, token_rows, eye, *, k_scale, v_scale
+):
+    """The float8 store with K in QFP8WT ``[num_blocks, KV, D, block_size]``.
+
+    V is stored as reshape_and_cache_kernel stores it. A QFP8WT write must cover whole
+    2-row x 64-column sticks, so a token cannot be scattered into its K page; as in
+    torch-spyre#5178, whole blocks are rewritten instead, and only the ``blocks`` this
+    step writes:
+
+    - the blocks are read back exactly (read_qfp8wt; ``eye`` is a [D, D] identity) and
+      viewed token-major, one [KV*D] row per (block, offset);
+    - token t's row replaces row ``token_rows[t]``, a row scatter like V's (an outer
+      comparison building a one-hot has no stick layout both its vectors can reach);
+    - each block is converted to QFP8WT and copied back whole along dim 0.
+
+    ``blocks`` [NB] repeats the null block for its padding; those entries write back what
+    they read.
+    """
+    from spyre_inference.custom_ops.fp8_matmul import read_qfp8wt, to_qfp8wt
+
+    v8 = quantize_kv(value, v_scale, v_rows.dtype)
+    for h, idx in enumerate(v_index):
+        v_rows.index_copy_(0, idx, v8[:, h])
+
+    num_tokens, num_kv_heads, head_size = key.shape
+    num_blocks = blocks.shape[0]
+    block_size = k_pages.shape[-1]
+    fmax = torch.finfo(k_pages.dtype).max
+    # The elementwise pass also materializes the fused-QKV view (see reshape_and_cache_kernel).
+    k = torch.clamp(key / k_scale if k_scale != 1.0 else key * 1.0, -fmax, fmax)
+    old = read_qfp8wt(k_pages.index_select(0, blocks), eye, key.dtype)  # [NB, KV, D, bs]
+    rows = old.permute(0, 3, 1, 2).reshape(num_blocks * block_size, num_kv_heads * head_size)
+    rows = rows.index_copy(0, token_rows, k.reshape(num_tokens, num_kv_heads * head_size))
+    new = rows.reshape(num_blocks, block_size, num_kv_heads, head_size).permute(0, 2, 3, 1)
+    k_pages.index_copy_(0, blocks, to_qfp8wt(new))

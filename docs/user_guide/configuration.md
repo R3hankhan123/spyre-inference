@@ -291,10 +291,12 @@ It needs a head size that is a multiple of 128; with a smaller one an FP8 model 
 model-dtype cache, and an explicit `--kv-cache-dtype fp8` is rejected. Other quantized cache dtypes (`fp8_e5m2`, `fp8_inc`, `nvfp4`,
 ...) are rejected at startup. Since the KV cache is sized from free device memory (see
 [KV cache size](#kv-cache-size)), an fp8 cache fits twice the tokens of an fp16 one.
-Attention still computes in the model dtype: pages are dequantized on read with the
-checkpoint's per-layer KV scales, or 1.0 when it has none. The speedup grows with the number of cached tokens each decode step
-reads, so it is small at short contexts; check accuracy against an fp16 cache before
-relying on it.
+Attention over a float8 cache runs Q·Kᵀ on FP8 tensors, and by default P·V too;
+`SPYRE_FP8_ATTN_FP16_PV=1` keeps P·V in fp16, multiplying fp16 P by the page cast to fp16.
+The FP8 matmuls need a block size that is a multiple of 128, as the default is; with
+`--block-size 64` the cache stays float8 but attention computes in fp16. Pages are scaled
+with the checkpoint's per-layer KV scales, or 1.0 when it has none. Check accuracy against
+a float16 cache before relying on it.
 
 The scales are compiled into the graphs as constants. A checkpoint whose layers carry
 different KV scales therefore compiles the transformer block and each recorded attention

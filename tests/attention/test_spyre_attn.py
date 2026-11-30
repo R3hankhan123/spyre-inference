@@ -34,6 +34,7 @@ from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from spyre_inference import envs
+from spyre_inference.custom_ops import fp8_matmul
 from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends import spyre_attn
 from spyre_inference.v1.attention.backends.spyre_attn import (
@@ -129,7 +130,9 @@ def _fresh_pages(
     if device.type != "spyre":
         shape = (num_blocks, num_kv_heads, block_size, head_size)
         page_dtype = torch.float8_e4m3fn if fp8 else dtype
-        return torch.zeros(shape, dtype=page_dtype), torch.zeros(shape, dtype=page_dtype)
+        # A float8 K cache whose block fills float8 sticks is QFP8WT [.., D, block_size].
+        k_shape = (*shape[:2], head_size, block_size) if fp8 and block_size % 128 == 0 else shape
+        return torch.zeros(k_shape, dtype=page_dtype), torch.zeros(shape, dtype=page_dtype)
     spec = AttentionSpec(
         block_size=block_size,
         num_kv_heads=num_kv_heads,
@@ -322,7 +325,13 @@ def _run_spyre_attn_test(
             # raw byte copy would read shuffled. The device conversion rounds a few values
             # one e4m3 step (2^-3 relative) from the host cast, mostly below the smallest
             # normal (2^-6); a misplaced or misordered store is off by far more.
-            stored = pages.to(dtype).to("cpu").float()
+            if name == "K" and attn_impl.fp8_qk:
+                # QFP8WT [.., D, block_size]: read back through the identity bmm.
+                eye = convert(torch.eye(head_size, dtype=dtype), cache_device)
+                stored = torch.compile(fp8_matmul.read_qfp8wt)(pages, eye, dtype)
+                stored = stored.to("cpu").float().transpose(-2, -1)
+            else:
+                stored = pages.to(dtype).to("cpu").float()
             torch.testing.assert_close(
                 stored,
                 expected.float(),
@@ -367,19 +376,22 @@ def _run_spyre_attn_test(
         sinks=sinks,
     )
 
-    if tolerance is not None:
-        atol, rtol = tolerance
+    if fp8:
+        _assert_fp8_read(output.to("cpu"), ref_output, fp8_math=True)
     else:
-        atol, rtol = (0.3, 0.2) if max(query_lens) >= 32 else (0.2, 0.2)
-    assert_close_outliers(
-        output.to("cpu"),
-        ref_output,
-        max_outliers=5,
-        atol=atol,
-        rtol=rtol,
-        outlier_atol=atol * 2,
-        outlier_rtol=rtol * 2,
-    )
+        if tolerance is not None:
+            atol, rtol = tolerance
+        else:
+            atol, rtol = (0.3, 0.2) if max(query_lens) >= 32 else (0.2, 0.2)
+        assert_close_outliers(
+            output.to("cpu"),
+            ref_output,
+            max_outliers=5,
+            atol=atol,
+            rtol=rtol,
+            outlier_atol=atol * 2,
+            outlier_rtol=rtol * 2,
+        )
 
     # Release Spyre DMA mappings eagerly. Python doesn't free the KV-page tensors between
     # tests until GC runs, but the Spyre VFIO driver keeps DMA regions mapped until the
@@ -1710,6 +1722,25 @@ def test_fp8_kv_cache_dtype(default_vllm_config):
         )
 
 
+@pytest.mark.parametrize("fp16_pv", [False, True], ids=["fp8_pv", "fp16_pv"])
+def test_fp8_math_needs_a_stick_wide_block(default_vllm_config, monkeypatch, fp16_pv):
+    """FP8 Q·Kᵀ writes block_size columns from a QFP8WT page; a 64-wide page keeps the
+    float8 cache but computes in fp16. SPYRE_FP8_ATTN_FP16_PV keeps P·V in fp16 only."""
+    from vllm.config import get_current_vllm_config
+
+    monkeypatch.setenv("SPYRE_FP8_ATTN_FP16_PV", str(int(fp16_pv)))
+    envs.clear_env_cache()
+    cache_config = get_current_vllm_config().cache_config
+    for block_size, fp8 in ((128, True), (256, True), (64, False), (192, False)):
+        monkeypatch.setattr(cache_config, "block_size", block_size)
+        impl = SpyreAttentionImpl(
+            num_heads=8, head_size=128, scale=1.0, num_kv_heads=2, kv_cache_dtype="fp8"
+        )
+        assert impl.kv_cache_fp8
+        assert impl.fp8_qk is fp8, block_size
+        assert impl.fp8_pv is (fp8 and not fp16_pv), block_size
+
+
 def test_encoder_layers_ignore_an_fp8_cache_dtype(default_vllm_config):
     """Upstream hands encoder layers the engine's cache dtype, but they keep no cache."""
     from vllm.v1.attention.backend import AttentionType
@@ -1992,7 +2023,28 @@ def test_prefill_page_group_keeps_the_group_as_a_batch_axis(monkeypatch):
     assert len(gathers) == 2 * (num_blocks // page_group) + 1
 
 
-def test_fp8_prefill_reads_match_the_dequantized_cache(monkeypatch):
+# (fp8_qk, fp8_pv): fp16 math on the dequantized pages, FP8 Q·Kᵀ with fp16 P·V
+# (SPYRE_FP8_ATTN_FP16_PV=1), and both matmuls in FP8 (the default).
+_FP8_MATH_PARAMS = pytest.mark.parametrize(
+    "fp8_qk,fp8_pv",
+    [(False, False), (True, False), (True, True)],
+    ids=["dequant", "fp8_qk", "fp8_qk_pv"],
+)
+
+
+def _assert_fp8_read(got, want, fp8_math):
+    if not fp8_math:
+        torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
+        return
+    # FP8 math also rounds Q (and P) to e4m3 (2^-4 relative each), which these peaked
+    # scores turn into ~5% of the output; a wrong operand or scale is off by ~100%.
+    rel = ((got.float() - want.float()).norm() / want.float().norm()).item()
+    assert rel < 0.1, f"fp8 math relative error {rel:.4f}"
+
+
+@_FP8_MATH_PARAMS
+@pytest.mark.parametrize("page_group", [1, 3])
+def test_fp8_prefill_reads_match_the_dequantized_cache(monkeypatch, fp8_qk, fp8_pv, page_group):
     """A float8 cache read through the scales equals the model-dtype read of its values."""
 
     use_python_for_each_tile(monkeypatch)
@@ -2022,17 +2074,30 @@ def test_fp8_prefill_reads_match_the_dequantized_cache(monkeypatch):
     scale = head_size**-0.5
 
     got = page_attn_prefill_kernel(
-        **common, k_pages=k8, v_pages=v8, scale=scale * k_scale, v_scale=v_scale
+        **common,
+        k_pages=k8.transpose(-2, -1).contiguous() if fp8_qk else k8,
+        v_pages=v8,
+        scale=scale * k_scale,
+        v_scale=v_scale,
+        page_group=page_group,
+        fp8_qk=fp8_qk,
+        fp8_pv=fp8_pv,
     )
     want = page_attn_prefill_kernel(**common, k_pages=k_dq, v_pages=v_dq, scale=scale)
-    torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
+    _assert_fp8_read(got, want, fp8_qk)
 
 
-def test_fp8_decode_batch_reads_match_the_dequantized_cache(monkeypatch):
+# One chunk takes the chunk reduction, several the entry-local merge; each has its own
+# P @ V.
+@_FP8_MATH_PARAMS
+@pytest.mark.parametrize("num_chunks", [1, 3])
+def test_fp8_decode_batch_reads_match_the_dequantized_cache(
+    monkeypatch, fp8_qk, fp8_pv, num_chunks
+):
     use_python_for_each_tile(monkeypatch)
     set_random_seed(0)
     num_kv_heads, qpk, head_size, block_size = 2, 4, 128, 64
-    num_seqs, bpc, num_chunks = 2, 2, 3
+    num_seqs, bpc = 2, 2
     k_scale, v_scale = 0.05, 0.02
     k8, v8, k_dq, v_dq = _fp8_pages(6, num_kv_heads, block_size, head_size, k_scale, v_scale)
 
@@ -2058,10 +2123,16 @@ def test_fp8_decode_batch_reads_match_the_dequantized_cache(monkeypatch):
     )
 
     got = batched_decode_kernel(
-        **common, k_pages=k8, v_pages=v8, scale=scale * k_scale, v_scale=v_scale
+        **common,
+        k_pages=k8.transpose(-2, -1).contiguous() if fp8_qk else k8,
+        v_pages=v8,
+        scale=scale * k_scale,
+        v_scale=v_scale,
+        fp8_qk=fp8_qk,
+        fp8_pv=fp8_pv,
     )
     want = batched_decode_kernel(**common, k_pages=k_dq, v_pages=v_dq, scale=scale)
-    torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
+    _assert_fp8_read(got, want, fp8_qk)
 
 
 _SLOT_CASES = [
@@ -2199,9 +2270,18 @@ def test_spyre_attn_store_fuses_to_one_kernel(default_vllm_config, num_kv_heads,
 @pytest.mark.parametrize(
     "configure_device", [pytest.param("spyre", id="device_spyre")], indirect=True
 )
+@pytest.mark.parametrize("fp16_pv", [False, True], ids=["fp8_pv", "fp16_pv"])
 def test_spyre_attn_fp8_kv_cache(
-    default_vllm_config, seq_lens, kv_scales, configure_compilation, configure_device
+    default_vllm_config,
+    monkeypatch,
+    seq_lens,
+    kv_scales,
+    fp16_pv,
+    configure_compilation,
+    configure_device,
 ):
+    monkeypatch.setenv("SPYRE_FP8_ATTN_FP16_PV", str(int(fp16_pv)))
+    envs.clear_env_cache()
     _run_spyre_attn_test(
         seq_lens=seq_lens,
         block_size=128,

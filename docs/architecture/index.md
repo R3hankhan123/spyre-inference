@@ -521,9 +521,33 @@ The store writes `K / k_scale` and `V / v_scale`, clamped to e4m3's range first 
 the float8 cast maps an overflow to NaN, and converts with `spyre.qfp8ch`: a plain `.to`
 has no device lowering and falls back to CPU, which writes bytes in sequential order
 while the fp8 -> fp16 read expects qfp8ch's order — so the pages are tagged `QFP8CH` in
-`head_major_kv_layout`. The two read kernels cast a gathered page back to the model
-dtype and apply `v_scale` to the output; `k_scale` is folded into the softmax scale the
-impl passes them. The attention math itself stays fp16.
+`head_major_kv_layout`. The two read kernels apply `v_scale` to the output; `k_scale`
+is folded into the softmax scale the impl passes them.
+
+Q·Kᵀ then runs on FP8 tensors, through `spyre.scaled_bmm` (`batchmatmulfp8`,
+`custom_ops/fp8_matmul.py`), on the batch dims each kernel already holds; prefill folds a
+KV head's query groups into the row axis, since a page is shared across them and
+`scaled_bmm` needs equal batch dims. Its second operand must be QFP8WT, so the K cache is
+stored that way, `[num_blocks, KV, D, block_size]` (`qfp8wt_k_layout`, torch-spyre#5178),
+and a gathered K page feeds Q·Kᵀ with no cast or requantize. A QFP8WT write must cover
+whole 2-row × 64-column sticks, so a token cannot be scattered into its K page:
+`reshape_and_cache_wt_kernel` rewrites whole blocks, only the ones a step writes (at most
+`T // block_size + max_num_seqs`). It reads them back exactly with a `bmm_fp8` against an
+FP8 identity, scatters the new tokens in as rows of the token-major view, and copies the
+blocks back with `index_copy_` on dim 0. V stays QFP8CH, written per token as before. Q is quantized per row to
+its own amax, so the fp16 product stays under 448 × head_size (57344 at 128); scaling Q
+to 448, as the FP8 linears do, overflows to inf. The page's block_size columns must fill
+float8 sticks, so the FP8 matmuls are on only for a block size that is a multiple of 128
+(the default); a 64-wide page lowers to garbage.
+
+P·V has two variants. By default it runs on `scaled_bmm` too, with P quantized per row
+like Q (`fp8_pv`); scaling P per row also keeps a page whose scores sit far below the
+running max from flushing to zero in e4m3. `SPYRE_FP8_ATTN_FP16_PV=1` keeps P in fp16 and
+multiplies it by the page cast to fp16, as attention over a float8 cache did before:
+`batchmatmulfp8` takes no fp16 operand, so fp16 × fp8 means the cast. The impl's
+`fp8_qk` and `fp8_pv` flags carry the choice into the kernels.
+
+The kernels keep the fp16 path for both matmuls, which the CPU tests compare against.
 
 The scales are per-tensor and per-layer, read from the layer's `_k_scale_float` /
 `_v_scale_float` (1.0 for a checkpoint without a `kv_cache_scheme`) at model load and
