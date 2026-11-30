@@ -70,3 +70,23 @@ def head_major_kv_layout(num_pages: int, block_size: int, head_size: int, dtype:
             else ElementArrangement.STANDARD
         ),
     )
+
+
+def qfp8wt_k_layout(num_blocks: int, num_kv_heads: int, head_size: int, block_size: int):
+    """A float8 K cache ``[num_blocks, KV, D, block_size]`` in QFP8WT, the layout
+    batchmatmulfp8 reads its second operand in, so a gathered page feeds ``scaled_bmm``
+    as is. As ``torch_spyre.model_utils.zeros_qfp8wt`` builds it (torch-spyre#5178): the
+    leading dims stay outermost, then the ``[D, block_size]`` matrix as ``[D, 1,
+    block_size]``. Same byte count as the QFP8CH page.
+    """
+    from torch_spyre._C import ElementArrangement, SpyreTensorLayout, get_device_dtype
+
+    fp8 = torch.float8_e4m3fn
+    stride = torch.empty(num_blocks, num_kv_heads, head_size, block_size, device="meta").stride()
+    return SpyreTensorLayout(
+        [num_blocks, num_kv_heads, head_size, 1, block_size],
+        [*stride[:-1], block_size, 1],
+        get_device_dtype(fp8),
+        {(0,): num_blocks, (1,): num_kv_heads, (2,): head_size, (3, 4): block_size},
+        ElementArrangement.QFP8WT,
+    )

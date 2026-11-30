@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     SPYRE_ATTN_MAX_CORES: int = 0
     SPYRE_JAGGED_DECODE: bool = True
     SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS: int = 32
+    SPYRE_FP8_ATTN_FP16_PV: bool = False
     SPYRE_BLOCKED_TRANSPOSE: bool = True
     SPYRE_KERNEL_CACHE: bool = False
     SPYRE_LOGITS_CPU_GATHER: bool = False
@@ -101,6 +102,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS": lambda: int(
         os.getenv("SPYRE_ATTN_SHARED_SLOT_MAX_CHUNKS", "32")
     ),
+    # Attention over a float8 KV cache runs Q·Kᵀ on FP8 tensors (batchmatmulfp8). When "0"
+    # (default), P·V does too, with P quantized per row; when "1", P stays fp16 and
+    # multiplies the page cast to fp16.
+    "SPYRE_FP8_ATTN_FP16_PV": lambda: bool(int(os.getenv("SPYRE_FP8_ATTN_FP16_PV", "0"))),
     # When "1" (default), build each linear layer's transposed weight on the host in
     # blocks of source rows. A plain `w.t().contiguous()` copies on one thread; the
     # blocked copy runs on torch's CPU threads and cuts model load time. Bit-identical.
