@@ -102,6 +102,9 @@ HOST_KERNELS: dict[str, str] = {
     "gpu.spec_decode.suffix.speculator._suffix_local_scan_kernel": "mrv2_suffix_local_scan",
     "gpu.spec_decode.suffix.speculator._suffix_finalize_kernel": "mrv2_suffix_finalize",
     "gpu.spec_decode.suffix.speculator._suffix_ingest_kernel": "mrv2_suffix_ingest",
+    "gpu.spec_decode.standalone_ar.speculator._prepare_prefill_inputs_kernel": (
+        "mrv2_prepare_prefill_inputs_spec"
+    ),
 }
 
 _TOP_K_TOP_P_OPS = ("cpu_topk_sampling", "cpu_topp_sampling", "cpu_topk_topp_sampling")
@@ -134,7 +137,6 @@ UNSUPPORTED_KERNELS: dict[str, str] = {
     "mamba_utils.get_aligned_state_indices_multi_group_kernel": (
         "mamba prefix caching (mamba_cache_mode='align')"
     ),
-    "mamba_utils.batch_memcpy_kernel": "Mamba state updates",
     "mamba_utils.precopy_mamba_align_fused_kernel": (
         "mamba prefix caching (mamba_cache_mode='align')"
     ),
