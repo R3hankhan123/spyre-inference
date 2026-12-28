@@ -5,14 +5,27 @@
 
 namespace cpu_micro_gemm {
 
-// Loads 16 DLFLOAT16 (NNP-data-type-1) values as fp32.
+// Every value load_dlf16x16 returns is the DLFLOAT16 value times 2^-96.
+constexpr float kDlf16Rebias = 0x1p96f;
+
+// Loads 16 DLFLOAT16 (NNP-data-type-1) values as fp32 scaled by 2^-96, with
+// z15 vector ops only (VCLFNH/VCLFNL need z16). DLFLOAT16 is sign, 6-bit
+// exponent with bias 31, 9-bit mantissa; sign-extending it to 32 bits and
+// shifting left by 14 puts the mantissa and exponent in place and copies the
+// sign into bits 31..29, so clearing bits 30 and 29 leaves an fp32 with
+// exponent bias 127, i.e. the value times 2^-96. Exact for every encoding but
+// the nonzero ones with a zero exponent (|x| < 2^-30, absolute error < 5e-10).
+// Callers fold the 2^96 into the other operand, which is exact.
 FORCE_INLINE vec_op::FP32Vec16 load_dlf16x16(const uint16_t* __restrict__ ptr) {
-  // VCLFNH / VCLFNL from NNP-data-type-1 (source format 0).
+  const __vector unsigned int mask = vec_splats(0x9FFFFFFFu);
   vec_op::f32x4x4_t reg;
   for (int i = 0; i < 2; ++i) {
-    const __vector unsigned short in = vec_xl(i * 16, ptr);
-    reg.val[2 * i] = vec_extend_to_fp32_hi(in, 0);
-    reg.val[2 * i + 1] = vec_extend_to_fp32_lo(in, 0);
+    const __vector signed short in =
+        vec_xl(i * 16, reinterpret_cast<const signed short*>(ptr));
+    const __vector unsigned int hi = (__vector unsigned int)vec_unpackh(in);
+    const __vector unsigned int lo = (__vector unsigned int)vec_unpackl(in);
+    reg.val[2 * i] = (__vector float)((hi << 14) & mask);
+    reg.val[2 * i + 1] = (__vector float)((lo << 14) & mask);
   }
   return vec_op::FP32Vec16(reg);
 }

@@ -71,10 +71,11 @@ if (S390_FOUND)
   if (ZDNN_INCLUDE_DIR AND ZDNN_LIB)
     message(STATUS "zDNN found: ${ZDNN_LIB}")
     set(SPYRE_ZDNN_SRC
+      "csrc/cpu/host_attention.cpp"
       "csrc/cpu/zdnn_attention.cpp"
       "csrc/cpu/zdnn_bindings.cpp"
       "csrc/cpu/zdnn_linear.cpp")
-    set(SPYRE_ZDNN_LIBS ${ZDNN_LIB})
+    set(SPYRE_ZDNN_LIBS ${ZDNN_LIB} ${OPEN_MP})
     set(SPYRE_ZDNN_FLAGS "-I${ZDNN_INCLUDE_DIR}" "-DSPYRE_HAS_ZDNN")
   else()
     message(STATUS "zDNN not found; NNPA linear kernels are disabled")

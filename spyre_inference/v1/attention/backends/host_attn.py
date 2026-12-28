@@ -19,6 +19,10 @@ attention backend's ``_C`` kernels are unavailable. The draft only needs a small
 paged KV cache on the host, so this backend writes K/V by slot and runs SDPA per
 request. It deliberately supports one page layout, ``LBHNC``, and no CUDA graphs.
 
+When ``_C_ZDNN`` provides it, decode tokens and spans of at most
+``HOST_KERNEL_MAX_QUERY_TOKENS`` (a speculative step's accepted tokens) run in
+one C++ call that reads K/V straight from the pages; longer prefills use SDPA.
+
 With ``use_nnpa`` the decode tokens and short prefills run QKᵀ, softmax and PV
 on the NNPA through zDNN instead. Each query token becomes its own stack entry
 whose visible keys are masked by an additive column bias, the one mask
@@ -43,9 +47,15 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from spyre_inference.custom_ops.nnpa_linear import nnpa_attention, nnpa_attention_available
+from spyre_inference.custom_ops.nnpa_linear import (
+    host_attention_available,
+    host_paged_attention,
+    nnpa_attention,
+    nnpa_attention_available,
+)
 
 NNPA_MAX_PREFILL_TOKENS = 16
+HOST_KERNEL_MAX_QUERY_TOKENS = 16
 # Additive bias for hidden keys: exp() of it underflows to 0 after softmax's max
 # subtraction, and it fits DLFLOAT16 and fp16.
 _NNPA_MASKED = -30000.0
@@ -113,6 +123,7 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
                 "and an NNPA device"
             )
         self.use_nnpa = use_nnpa
+        self.use_host_kernel = not use_nnpa and head_size % 16 == 0 and host_attention_available()
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError("HostAttentionBackendImpl supports decoder attention")
         if alibi_slopes or sinks is not None:
@@ -336,11 +347,11 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
                 for _ in range(end - start):
                     _, first, key_end = rows[row]
                     n = key_end - first
-                    kt[row, :, :, :n] = req_k[first - lo : key_end - lo].permute(1, 2, 0).to(
-                        torch.float32
+                    kt[row, :, :, :n] = (
+                        req_k[first - lo : key_end - lo].permute(1, 2, 0).to(torch.float32)
                     )
-                    vt[row, :, :n, :] = req_v[first - lo : key_end - lo].permute(1, 0, 2).to(
-                        torch.float32
+                    vt[row, :, :n, :] = (
+                        req_v[first - lo : key_end - lo].permute(1, 0, 2).to(torch.float32)
                     )
                     if n < width:
                         kt[row, :, :, n:] = 0.0
@@ -394,6 +405,8 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
         seq_lens = attn_metadata.seq_lens.cpu().tolist()
         block_table = attn_metadata.block_table
         block_size = key_cache.shape[1]
+        use_kernel = self.use_host_kernel and query.dtype == key_cache.dtype
+        kernel_requests = False
         decode_requests: list[tuple[int, int, int]] = []
         nnpa_requests: list[tuple[int, int, int, int]] = []
         for req in range(len(seq_lens)):
@@ -402,7 +415,9 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
             if query_len <= 0:
                 continue
             seq_len = int(seq_lens[req])
-            if self.use_nnpa and query_len <= NNPA_MAX_PREFILL_TOKENS:
+            if use_kernel and query_len <= HOST_KERNEL_MAX_QUERY_TOKENS:
+                kernel_requests = True
+            elif self.use_nnpa and query_len <= NNPA_MAX_PREFILL_TOKENS:
                 nnpa_requests.append((req, start, end, seq_len))
             elif query_len == 1:
                 decode_requests.append((req, start, seq_len))
@@ -419,6 +434,19 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
                     seq_len,
                     output,
                 )
+        if kernel_requests:
+            host_paged_attention(
+                output.view(-1, self.num_heads, self.head_size),
+                query.view(-1, self.num_heads, self.head_size),
+                key_cache,
+                value_cache,
+                block_table,
+                attn_metadata.query_start_loc,
+                attn_metadata.seq_lens,
+                self.scale,
+                self.sliding_window or 0,
+                HOST_KERNEL_MAX_QUERY_TOKENS,
+            )
         if decode_requests:
             self._forward_decode(
                 decode_requests,

@@ -52,6 +52,41 @@ def nnpa_attention_available() -> bool:
     return nnpa_linear_available() and hasattr(torch.ops._spyre_zdnn, "zdnn_attention")
 
 
+def host_attention_available() -> bool:
+    """True when ``_C_ZDNN`` provides the host paged-attention kernel."""
+    _ensure_extension()
+    ops = getattr(torch.ops, "_spyre_zdnn", None)
+    return ops is not None and hasattr(ops, "host_paged_attention")
+
+
+def host_paged_attention(
+    out: torch.Tensor,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    scale: float,
+    sliding_window: int,
+    max_query_len: int,
+) -> None:
+    """Paged attention on the host cores for every request whose query is at most
+    ``max_query_len`` tokens; the other requests' rows of ``out`` are untouched."""
+    torch.ops._spyre_zdnn.host_paged_attention(
+        out,
+        query,
+        key_cache,
+        value_cache,
+        block_table.to(torch.int32).contiguous(),
+        query_start_loc.to(torch.int32).contiguous(),
+        seq_lens.to(torch.int32).contiguous(),
+        float(scale),
+        int(sliding_window),
+        int(max_query_len),
+    )
+
+
 def nnpa_attention(
     q: torch.Tensor, kt: torch.Tensor, v: torch.Tensor, mask: torch.Tensor
 ) -> torch.Tensor:

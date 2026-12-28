@@ -20,7 +20,12 @@ import torch
 import torch.nn.functional as F
 from vllm.v1.kv_cache_interface import AttentionSpec
 
-from spyre_inference.custom_ops.nnpa_linear import nnpa_attention, nnpa_attention_available
+from spyre_inference.custom_ops.nnpa_linear import (
+    host_attention_available,
+    host_paged_attention,
+    nnpa_attention,
+    nnpa_attention_available,
+)
 from spyre_inference.v1.attention.backends import host_attn
 from spyre_inference.v1.attention.backends.host_attn import (
     HostAttentionBackendImpl,
@@ -70,11 +75,11 @@ def test_decode_gqa_matches_sdpa_reference():
     torch.testing.assert_close(output, expected)
 
 
-def _run_mixed_batch(use_nnpa: bool, sliding_window: int | None):
+def _run_mixed_batch(use_nnpa: bool, sliding_window: int | None, head_size: int = 8):
     # GQA (4 query heads on 2 KV heads); request 0 decodes one token after 6,
     # request 1 prefills 3 tokens after 2 cached ones, across 4-slot pages.
     torch.manual_seed(0)
-    num_heads, num_kv_heads, head_size, block_size = 4, 2, 8, 4
+    num_heads, num_kv_heads, block_size = 4, 2, 4
     impl = HostAttentionBackendImpl(
         num_heads=num_heads,
         head_size=head_size,
@@ -214,3 +219,118 @@ def test_zdnn_attention_kernel_matches_torch_beyond_stick_sizes():
     mask[:, 250:] = -30000.0
     actual = nnpa_attention(q, kt, v, mask)
     torch.testing.assert_close(actual, _reference_attention(q, kt, v, mask), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not host_attention_available(), reason="host attention kernel is unavailable")
+@pytest.mark.parametrize("sliding_window", [None, 3])
+def test_host_kernel_mixed_batch_matches_oracle(sliding_window):
+    # head_size 64 routes both requests through the C++ kernel.
+    actual, expected = _run_mixed_batch(use_nnpa=False, sliding_window=sliding_window, head_size=64)
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+
+
+def _paged_reference(query, key_cache, value_cache, block_table, qsl, seq_lens, scale, window):
+    num_heads, num_kv_heads = query.shape[1], key_cache.shape[2]
+    block_size = key_cache.shape[1]
+    out = torch.zeros(query.shape, dtype=torch.float32)
+    for req, seq_len in enumerate(seq_lens):
+        start, end = qsl[req], qsl[req + 1]
+        pages = block_table[req, : (seq_len + block_size - 1) // block_size].long()
+        k = key_cache[pages].reshape(-1, num_kv_heads, query.shape[2])[:seq_len].float()
+        v = value_cache[pages].reshape(-1, num_kv_heads, query.shape[2])[:seq_len].float()
+        positions = torch.arange(seq_len - (end - start), seq_len)
+        keys = torch.arange(seq_len)
+        mask = keys[None, :] <= positions[:, None]
+        if window:
+            mask &= keys[None, :] > positions[:, None] - window
+        group = num_heads // num_kv_heads
+        attended = F.scaled_dot_product_attention(
+            query[start:end].float().transpose(0, 1),
+            k.repeat_interleave(group, 1).transpose(0, 1),
+            v.repeat_interleave(group, 1).transpose(0, 1),
+            attn_mask=mask,
+            scale=scale,
+        )
+        out[start:end] = attended.transpose(0, 1)
+    return out
+
+
+@pytest.mark.skipif(not host_attention_available(), reason="host attention kernel is unavailable")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("sliding_window", [0, 7])
+def test_host_kernel_paged_spans_match_reference(dtype, sliding_window):
+    # Granite-like GQA heads, shuffled pages, decode and speculative spans next
+    # to a 17-token span the kernel must leave alone, and a strided query
+    # view as a fused QKV split produces.
+    torch.manual_seed(0)
+    num_heads, num_kv_heads, head_size, block_size = 32, 8, 128, 16
+    query_lens = [1, 5, 0, 1, 17]
+    seq_lens = [1, 40, 9, 300, 30]
+    qsl = [0]
+    for n in query_lens:
+        qsl.append(qsl[-1] + n)
+    num_pages = sum((n + block_size - 1) // block_size for n in seq_lens)
+    key_cache = torch.randn(num_pages, block_size, num_kv_heads, head_size).to(dtype)
+    value_cache = torch.randn(num_pages, block_size, num_kv_heads, head_size).to(dtype)
+    order = torch.randperm(num_pages, dtype=torch.int32)
+    block_table = torch.zeros(len(seq_lens), 32, dtype=torch.int32)
+    used = 0
+    for req, seq_len in enumerate(seq_lens):
+        n = (seq_len + block_size - 1) // block_size
+        block_table[req, :n] = order[used : used + n]
+        used += n
+    fused = torch.randn(qsl[-1], 2 * num_heads * head_size).to(dtype)
+    query = fused[:, : num_heads * head_size].view(-1, num_heads, head_size)
+    output = torch.full((qsl[-1], num_heads, head_size), 7.0, dtype=dtype)
+    scale = head_size**-0.5
+
+    host_paged_attention(
+        output,
+        query,
+        key_cache,
+        value_cache,
+        block_table,
+        torch.tensor(qsl, dtype=torch.int32),
+        torch.tensor(seq_lens, dtype=torch.int32),
+        scale,
+        sliding_window,
+        16,
+    )
+
+    expected = _paged_reference(
+        query, key_cache, value_cache, block_table, qsl, seq_lens, scale, sliding_window
+    )
+    kernel_rows = qsl[-2]
+    torch.testing.assert_close(
+        output[:kernel_rows].float(), expected[:kernel_rows], atol=2e-2, rtol=2e-2
+    )
+    assert torch.all(output[kernel_rows:] == 7.0)
+
+
+@pytest.mark.skipif(not host_attention_available(), reason="host attention kernel is unavailable")
+def test_host_kernel_reads_fp16_zeros_and_subnormals():
+    # The fp16 K/V widening is bit-level. Key 0 mixes zeros and subnormals, so
+    # it scores ~0; reading either as a normal (2^-15 scale) would score it
+    # ~0.03 and move the softmax weight of key 1 by more than the tolerance.
+    query = torch.full((1, 1, 16), 64.0, dtype=torch.float16)
+    key_cache = torch.zeros(1, 2, 1, 16, dtype=torch.float16)
+    key_cache[0, 0, 0, 1::2] = torch.tensor(6e-8, dtype=torch.float16)
+    key_cache[0, 1, 0] = 2.0**-10
+    value_cache = torch.zeros(1, 2, 1, 16, dtype=torch.float16)
+    value_cache[0, 1, 0] = 1.0
+    output = torch.empty(1, 1, 16, dtype=torch.float16)
+    host_paged_attention(
+        output,
+        query,
+        key_cache,
+        value_cache,
+        torch.zeros(1, 1, dtype=torch.int32),
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([2], dtype=torch.int32),
+        1.0,
+        0,
+        16,
+    )
+    scores = key_cache[0, :, 0].float() @ query[0, 0].float()
+    expected = torch.softmax(scores, 0) @ value_cache[0, :, 0].float()
+    torch.testing.assert_close(output[0, 0].float(), expected, atol=1e-3, rtol=1e-3)

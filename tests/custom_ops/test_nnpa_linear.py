@@ -30,13 +30,18 @@ def _normed_ref(x, w, wn, eps):
     return (h * wn.float()) @ w.float().t()
 
 
+# M <= 8 runs the CPU GEMV over the stickified weight, larger M the NNPA.
+_M_PATHS = pytest.mark.parametrize("m", [3, 8, 37])
+
+
 @pytest.mark.skipif(not nnpa_linear_available(), reason="zDNN NNPA is unavailable")
-def test_zdnn_linear_matches_torch_for_unaligned_m_and_large_n():
+@_M_PATHS
+def test_zdnn_linear_matches_torch_for_unaligned_m_and_large_n(m):
     # M is not a multiple of the 32-row stick, and N is wider than one zDNN
     # column chunk, so this exercises padding and N splitting.
     weight = torch.randn(8192, 2560, dtype=torch.float16)
     bias = torch.randn(8192, dtype=torch.float16)
-    x = torch.randn(3, 2560, dtype=torch.float16)
+    x = torch.randn(m, 2560, dtype=torch.float16)
 
     packed = pack_nnpa_weight(weight, bias)
     actual = nnpa_linear_forward(x, packed, 8192)
@@ -46,9 +51,10 @@ def test_zdnn_linear_matches_torch_for_unaligned_m_and_large_n():
 
 
 @pytest.mark.skipif(not nnpa_linear_available(), reason="zDNN NNPA is unavailable")
-def test_zdnn_normed_linear_folds_rmsnorm():
+@_M_PATHS
+def test_zdnn_normed_linear_folds_rmsnorm(m):
     torch.manual_seed(0)
-    M, K, N, eps = 3, 2560, 2048, 1e-5
+    M, K, N, eps = m, 2560, 2048, 1e-5
     x = torch.randn(M, K, dtype=torch.float16)
     norm = torch.rand(K, dtype=torch.float16) + 0.5
     weight = torch.randn(N, K, dtype=torch.float16) * 0.02
@@ -61,9 +67,10 @@ def test_zdnn_normed_linear_folds_rmsnorm():
 
 
 @pytest.mark.skipif(not nnpa_linear_available(), reason="zDNN NNPA is unavailable")
-def test_zdnn_gated_linear_fuses_silu():
+@_M_PATHS
+def test_zdnn_gated_linear_fuses_silu(m):
     torch.manual_seed(0)
-    M, K, H, eps = 3, 2560, 2048, 1e-5
+    M, K, H, eps = m, 2560, 2048, 1e-5
     x = torch.randn(M, K, dtype=torch.float16)
     norm = torch.rand(K, dtype=torch.float16) + 0.5
     gate = torch.randn(H, K, dtype=torch.float16) * 0.02
@@ -76,3 +83,35 @@ def test_zdnn_gated_linear_fuses_silu():
     h = h * norm.float()
     expected = (F.silu(h @ gate.float().t()) * (h @ up.float().t())).to(torch.float16)
     torch.testing.assert_close(actual, expected, atol=0.2, rtol=0.03)
+
+
+@pytest.mark.skipif(not nnpa_linear_available(), reason="zDNN NNPA is unavailable")
+@pytest.mark.parametrize(
+    "m,n,k",
+    # Ragged 16-column tiles and a partial last 64-column group, K split across
+    # threads with a partial last K block, and an LM-head-wide N.
+    [(1, 128, 64), (5, 17, 129), (7, 491, 1023), (8, 1000, 2049), (4, 49155, 2048)],
+)
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+def test_zdnn_gemv_shapes(m, n, k, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(m, k, dtype=dtype)
+    weight = (torch.randn(n, k) / k**0.5).to(dtype)
+    bias = torch.randn(n, dtype=dtype)
+
+    actual = nnpa_linear_forward(x, pack_nnpa_weight(weight, bias), n)
+    expected = F.linear(x.float(), weight.float(), bias.float())
+    torch.testing.assert_close(actual.float(), expected, atol=3e-2, rtol=3e-2)
+
+
+@pytest.mark.skipif(not nnpa_linear_available(), reason="zDNN NNPA is unavailable")
+def test_zdnn_gemv_strided_rows():
+    # A column slice of a wider activation keeps a row stride larger than K.
+    torch.manual_seed(0)
+    k, n = 256, 192
+    x = torch.randn(4, 2 * k, dtype=torch.float16)[:, :k]
+    weight = (torch.randn(n, k) / k**0.5).to(torch.float16)
+    out = torch.empty(4, n, dtype=torch.float16)
+    torch.ops._spyre_zdnn.zdnn_weight_packed_linear(out, x, pack_nnpa_weight(weight), n)
+    expected = F.linear(x.float(), weight.float())
+    torch.testing.assert_close(out.float(), expected, atol=3e-2, rtol=3e-2)
