@@ -395,7 +395,8 @@ def use_triton() -> bool:
 
 
 # Packages of the speculators the platform refuses: the sweep skips their modules, except
-# those swept code imports (DFlash uses eagle.eagle3_utils).
+# those swept code imports (DFlash uses eagle.eagle3_utils). standalone_ar is swept: the
+# NNPA draft (--draft-device nnpa) runs it.
 _REFUSED_SPECULATORS = frozenset(
     {
         "autoregressive",
@@ -408,7 +409,6 @@ _REFUSED_SPECULATORS = frozenset(
         "mtp",
         "multi_module_mtp",
         "ngram",
-        "standalone_ar",
         "target_dependent_ar",
     }
 )

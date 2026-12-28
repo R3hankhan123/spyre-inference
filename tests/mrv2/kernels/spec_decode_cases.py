@@ -13,7 +13,8 @@
 # limitations under the License.
 
 """Parity cases for the spec-decode host kernels: the rejection sampler XPress
-verifies with and DFlash's input prep. Registered into parity_cases.CASES."""
+verifies with, DFlash's and the standalone AR draft's input prep. Registered into
+parity_cases.CASES."""
 
 import types
 
@@ -319,6 +320,63 @@ def prepare_dflash_inputs_chunked_prefill(g):
 def prepare_dflash_inputs_kernel_block_stride(g):
     """A packed KV cache strides blocks past their own tokens."""
     return _prepare_dflash(g, 4, chunked=False, stride_blocks=2)
+
+
+def _standalone_ar_prefill(g, num_reqs: int):
+    sa = _m("spec_decode.standalone_ar.speculator")
+    max_reqs, max_tokens, max_model_len = 7, 48, 40
+    qlens = torch.randint(1, 6, (num_reqs,), generator=g)
+    qsl = torch.cat([torch.zeros(1, dtype=torch.int64), qlens.cumsum(0)]).to(torch.int32)
+    num_tokens = int(qsl[-1])
+    # Starts near max_model_len clamp the last positions and seq_lens.
+    starts = torch.randint(0, max_model_len - 2, (num_reqs,), generator=g)
+    batch = types.SimpleNamespace(
+        num_reqs=num_reqs,
+        num_tokens=num_tokens,
+        query_start_loc_np=qsl.numpy(),
+        query_start_loc=qsl,
+        input_ids=torch.randint(0, 900, (num_tokens,), generator=g, dtype=torch.int32),
+        positions=torch.cat([torch.arange(int(s), int(s) + int(n)) for s, n in zip(starts, qlens)]),
+        seq_lens=(starts + qlens).to(torch.int32),
+        idx_mapping=_perm(g, max_reqs, num_reqs).to(torch.int64),
+    )
+    num_rejected = torch.minimum(torch.randint(0, 3, (num_reqs,), generator=g), qlens - 1)
+    last_sampled = torch.randint(0, 900, (max_reqs,), generator=g)
+    state = dict(
+        query_start_loc=torch.full((max_reqs + 1,), -7, dtype=torch.int32),
+        seq_lens=torch.full((max_reqs,), -7, dtype=torch.int32),
+        expanded_input_ids=torch.full((max_tokens + max_reqs,), -7, dtype=torch.int32),
+        expanded_positions=torch.full((max_tokens + max_reqs,), -7, dtype=torch.int64),
+        last_token_indices=torch.full((max_reqs,), -7, dtype=torch.int64),
+    )
+
+    def run(s):
+        buffers = types.SimpleNamespace(
+            query_start_loc=s["query_start_loc"], seq_lens=s["seq_lens"]
+        )
+        return sa.prepare_prefill_inputs(
+            buffers,
+            batch,
+            last_sampled,
+            num_rejected,
+            s["expanded_input_ids"],
+            s["expanded_positions"],
+            s["last_token_indices"],
+            max_reqs,
+            max_model_len,
+        )
+
+    return run, state
+
+
+@case("gpu.spec_decode.standalone_ar.speculator._prepare_prefill_inputs_kernel")
+def standalone_ar_prepare_prefill_inputs(g):
+    return _standalone_ar_prefill(g, 5)
+
+
+@case("gpu.spec_decode.standalone_ar.speculator._prepare_prefill_inputs_kernel")
+def standalone_ar_prepare_prefill_inputs_one_request(g):
+    return _standalone_ar_prefill(g, 1)
 
 
 _SUF = "gpu.spec_decode.suffix.speculator"
