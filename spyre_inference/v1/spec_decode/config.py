@@ -177,7 +177,7 @@ def validate_nnpa_draft_config(config) -> None:
     spec = config.speculative_config
     if spec is None:
         raise ValueError("additional_config['draft_device'] requires --speculative-config")
-    if not spec.uses_draft_model():
+    if spec.method != "draft_model":
         raise ValueError("additional_config['draft_device'] supports only method='draft_model'")
     draft = spec.draft_model_config
     if draft is None:

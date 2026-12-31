@@ -74,6 +74,7 @@ if (S390_FOUND)
       "csrc/cpu/host_attention.cpp"
       "csrc/cpu/zdnn_attention.cpp"
       "csrc/cpu/zdnn_bindings.cpp"
+      "csrc/cpu/zdnn_int8_linear.cpp"
       "csrc/cpu/zdnn_linear.cpp")
     set(SPYRE_ZDNN_LIBS ${ZDNN_LIB} ${OPEN_MP})
     set(SPYRE_ZDNN_FLAGS "-I${ZDNN_INCLUDE_DIR}" "-DSPYRE_HAS_ZDNN")

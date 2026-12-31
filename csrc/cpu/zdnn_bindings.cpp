@@ -15,6 +15,7 @@
 // Kept in its own extension so a host without libzdnn can still import _C.
 
 #include <optional>
+#include <tuple>
 
 #include <torch/all.h>
 #include <torch/library.h>
@@ -35,6 +36,13 @@ void zdnn_weight_packed_linear_normed(at::Tensor& out, const at::Tensor& mat1,
 void zdnn_weight_packed_linear_gated(at::Tensor& out, const at::Tensor& mat1,
                                      const at::Tensor& packed, int64_t N,
                                      double eps);
+bool zdnn_int8_is_available();
+std::tuple<at::Tensor, at::Tensor, at::Tensor> zdnn_int8_convert_weight(
+    const at::Tensor& weight, const std::optional<at::Tensor>& fold, bool gated);
+void zdnn_int8_linear(at::Tensor& out, const at::Tensor& x,
+                      const at::Tensor& packed, const at::Tensor& scale,
+                      const at::Tensor& host_q, int64_t N, double eps,
+                      bool gated);
 at::Tensor zdnn_attention(const at::Tensor& q, const at::Tensor& kt,
                           const at::Tensor& v, const at::Tensor& mask);
 void host_paged_attention(at::Tensor& out, const at::Tensor& query,
@@ -44,6 +52,12 @@ void host_paged_attention(at::Tensor& out, const at::Tensor& query,
                           const at::Tensor& query_start_loc,
                           const at::Tensor& seq_lens, double scale,
                           int64_t sliding_window, int64_t max_query_len);
+
+void host_rope(const at::Tensor& positions, at::Tensor& query,
+               const std::optional<at::Tensor>& key, int64_t head_size,
+               const at::Tensor& cos_sin_cache, bool is_neox);
+at::Tensor host_scaled_add(const at::Tensor& residual, const at::Tensor& x,
+                           double scale);
 
 TORCH_LIBRARY(_spyre_zdnn, ops) {
   ops.def("zdnn_is_available() -> bool");
@@ -73,6 +87,18 @@ TORCH_LIBRARY(_spyre_zdnn, ops) {
       "Tensor packed, int N, float eps) -> ()");
   ops.impl("zdnn_weight_packed_linear_gated", torch::kCPU,
            &zdnn_weight_packed_linear_gated);
+  ops.def("zdnn_int8_is_available() -> bool");
+  ops.impl("zdnn_int8_is_available", c10::DispatchKey::BackendSelect,
+           &zdnn_int8_is_available);
+  ops.impl("zdnn_int8_is_available", torch::kCPU, &zdnn_int8_is_available);
+  ops.def(
+      "zdnn_int8_convert_weight(Tensor weight, Tensor? fold, bool gated) "
+      "-> (Tensor, Tensor, Tensor)");
+  ops.impl("zdnn_int8_convert_weight", torch::kCPU, &zdnn_int8_convert_weight);
+  ops.def(
+      "zdnn_int8_linear(Tensor(a0!) out, Tensor x, Tensor packed, Tensor scale, "
+      "Tensor host_q, int N, float eps, bool gated) -> ()");
+  ops.impl("zdnn_int8_linear", torch::kCPU, &zdnn_int8_linear);
   ops.def("zdnn_attention(Tensor q, Tensor kt, Tensor v, Tensor mask) -> Tensor");
   ops.impl("zdnn_attention", torch::kCPU, &zdnn_attention);
   ops.def(
@@ -81,6 +107,12 @@ TORCH_LIBRARY(_spyre_zdnn, ops) {
       "Tensor seq_lens, float scale, int sliding_window, int max_query_len) "
       "-> ()");
   ops.impl("host_paged_attention", torch::kCPU, &host_paged_attention);
+  ops.def(
+      "host_rope(Tensor positions, Tensor(a0!) query, Tensor(a1!)? key, "
+      "int head_size, Tensor cos_sin_cache, bool is_neox) -> ()");
+  ops.impl("host_rope", torch::kCPU, &host_rope);
+  ops.def("host_scaled_add(Tensor residual, Tensor x, float scale) -> Tensor");
+  ops.impl("host_scaled_add", torch::kCPU, &host_scaled_add);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

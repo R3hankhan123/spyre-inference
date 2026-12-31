@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import types
 from typing import Any, Iterator
 
 import torch
@@ -35,13 +36,20 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import Attention
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.model_loader import get_model
+from vllm.model_executor.models.granite import GraniteDecoderLayer
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.standalone_ar import speculator as standalone_ar
 
-from spyre_inference.custom_ops.nnpa_linear import NnpaLinearMethod
+from spyre_inference.custom_ops.nnpa_linear import (
+    NnpaLinearMethod,
+    host_elementwise_available,
+    host_rope,
+    host_scaled_add,
+)
 from spyre_inference.v1.attention.backends.host_attn import (
     HostAttentionBackend,
     HostAttentionBackendImpl,
@@ -193,6 +201,46 @@ def _fold_granite_norms(model: nn.Module) -> None:
         mlp.act_fn = nn.Identity()
 
 
+def _host_rope_forward(self, positions, query, key=None):
+    """RotaryEmbedding.forward_native, rotating in place with one host kernel."""
+    cache = self._match_cos_sin_cache_dtype(query)
+    host_rope(positions, query, key, self.head_size, cache, self.is_neox_style)
+    return query, key
+
+
+def _granite_layer_forward(self, positions, hidden_states):
+    """GraniteDecoderLayer.forward with each residual + x * multiplier in one op."""
+    residual = hidden_states
+    hidden_states = self.input_layernorm(hidden_states)
+    hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+    hidden_states = host_scaled_add(residual, hidden_states, self.residual_multiplier)
+    residual = hidden_states
+    hidden_states = self.post_attention_layernorm(hidden_states)
+    hidden_states = self.mlp(hidden_states)
+    return host_scaled_add(residual, hidden_states, self.residual_multiplier)
+
+
+def _host_elementwise(model: nn.Module) -> None:
+    """Replace the draft's eager fp16 RoPE and residual ops with host kernels.
+
+    On s390x each small fp16 ATen op is slow, and the RoPE alone issues about
+    eight per layer. Only the plain RotaryEmbedding math (any cos/sin cache) and
+    vLLM's GraniteDecoderLayer are replaced.
+    """
+    if not host_elementwise_available():
+        return
+    for module in model.modules():
+        cls = type(module)
+        if (
+            isinstance(module, RotaryEmbedding)
+            and cls.forward_static is RotaryEmbedding.forward_static
+            and cls.forward_native is RotaryEmbedding.forward_native
+        ):
+            module._forward_method = types.MethodType(_host_rope_forward, module)
+        elif cls is GraniteDecoderLayer:
+            module.forward = types.MethodType(_granite_layer_forward, module)
+
+
 def hostify_draft(
     model: nn.Module, nnpa_attention: bool = False, fold_norms: bool = False
 ) -> nn.Module:
@@ -222,6 +270,7 @@ def hostify_draft(
             module.quant_method.process_weights_after_loading(module)
 
     _hostify_attention(model, nnpa_attention)
+    _host_elementwise(model)
     return model
 
 
@@ -358,6 +407,8 @@ class SpyreNnpaDraftSpeculator(standalone_ar.StandaloneARSpeculator):
         draft_parallel = replace(
             spec.draft_parallel_config,
             tensor_parallel_size=1,
+            # Re-derived for TP=1; the target's TP>1 default fails validation.
+            dbo_schedule=None,
             rank=self.vllm_config.parallel_config.rank,
         )
         draft_vllm_config = replace(

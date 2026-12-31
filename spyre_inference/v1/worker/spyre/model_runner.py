@@ -65,7 +65,7 @@ class SpyreModelRunnerV2(GPUModelRunner):
             self.speculator is not None
             and (getattr(vllm_config, "additional_config", None) or {}).get("draft_device")
             == "nnpa"
-            and vllm_config.speculative_config.uses_draft_model()
+            and vllm_config.speculative_config.method == "draft_model"
         ):
             from spyre_inference.v1.worker.spyre.nnpa_draft_speculator import (
                 SpyreNnpaDraftSpeculator,
