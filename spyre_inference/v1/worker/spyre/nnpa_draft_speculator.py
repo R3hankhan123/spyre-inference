@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import threading
 import types
 from typing import TYPE_CHECKING, Any, Iterator
 
@@ -65,7 +66,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def _size_host_threads(vllm_config: VllmConfig) -> None:
+def _size_host_threads(vllm_config: VllmConfig) -> int:
     """Give the rank that runs the host draft a real share of the host CPUs.
 
     Spyre's ``configure_threading`` divides the host core budget across the TP
@@ -95,6 +96,8 @@ def _size_host_threads(vllm_config: VllmConfig) -> None:
     )
     if rank == 0 and target > current:
         torch.set_num_threads(target)
+        return target
+    return current
 
 
 class _SingleTPGroup:
@@ -380,7 +383,8 @@ class _HostDraft:
     speculative_config: Any
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
-        _size_host_threads(vllm_config)
+        self._draft_threads = _size_host_threads(vllm_config)
+        self._logged_draft_threads = False
         super().__init__(vllm_config, device)  # ty: ignore[too-many-positional-arguments]
         self._tp_group: Any = None
         self._tp_rank = 0
@@ -441,6 +445,19 @@ class _HostDraft:
             out = self.draft_tokens[:num_reqs]
             torch.distributed.broadcast(out, src=tp_src, group=tp_group.cpu_group)
             return out
+        # OpenMP thread counts are per calling thread, so a propose that runs on
+        # another thread than the constructor would keep the worker's small pool.
+        threads = torch.get_num_threads()
+        if not self._logged_draft_threads:
+            self._logged_draft_threads = True
+            logger.info(
+                "host draft propose: thread=%s torch_threads=%d target=%d",
+                threading.current_thread().name,
+                threads,
+                self._draft_threads,
+            )
+        if threads != self._draft_threads:
+            torch.set_num_threads(self._draft_threads)
         out = self._draft(input_batch, *args, **kwargs)
         if tp_size > 1:
             torch.distributed.broadcast(out, src=tp_src, group=tp_group.cpu_group)
