@@ -44,7 +44,7 @@ def normalize_speculative_config(engine_args) -> None:
         if engine_args.enable_prefix_caching is None:
             engine_args.enable_prefix_caching = False
         return
-    if _draft_device(engine_args) == "nnpa" and method == "draft_model":
+    if method == "draft_model":
         spec = dict(spec)
         if "max_model_len" not in spec and engine_args.max_model_len is not None:
             spec["max_model_len"] = engine_args.max_model_len
