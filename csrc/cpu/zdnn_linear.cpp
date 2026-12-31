@@ -41,6 +41,7 @@ extern "C" {
 #include <zdnn.h>
 }
 
+#include <algorithm>
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
@@ -215,12 +216,13 @@ uint8_t* aligned_workspace(int64_t bytes) {
   return static_cast<uint8_t*>(buffer.get());
 }
 
-// Decode-sized M runs on the CPU cores instead of the NNPA: a matmul with few
-// rows is bound by streaming the weight, which the NNPA does at well below
-// memory bandwidth. All threads read the same stickified DLFLOAT16 weight.
-// Adapted from vLLM's zdnn-v2 gemm.cpp, with the RMSNorm and SiLU-gate
-// epilogues of the NNPA path below.
-constexpr int64_t kGemvMaxM = 8;
+// M <= 2 runs on the CPU cores instead of the NNPA. The NNPA's time is flat in
+// M (it pads to a 32-row stick); the z15 GEMV's grows with M, as decoding
+// DLFLOAT16 and the FMAs bound it, so on the draft's shapes it only wins at
+// M <= 2. All threads read the same stickified DLFLOAT16 weight. Adapted from
+// vLLM's zdnn-v2 gemm.cpp, with the RMSNorm and SiLU-gate epilogues of the
+// NNPA path below.
+constexpr int64_t kGemvMaxM = 2;
 // Rows of a 64-column group swept at a time (32 KB of DLFLOAT16), so the four
 // 16-column tiles reuse it from L1 and each line is fetched from memory once.
 constexpr int64_t kGemvKBlock = 256;
@@ -682,6 +684,47 @@ void run_epilogue(const uint8_t* buf, const uint8_t* ubuf, uint8_t* out_ptr,
   });
 }
 
+// Columns of one concurrently issued NNPA call. Each column chunk is issued by
+// its own thread, so a decode-sized linear (a single 32-row slice) streams its
+// weight through as many NNPAs as the threads' cores sit on, instead of
+// through the one NNPA of the calling thread's chip.
+constexpr int64_t kMinChunkCols = 256;
+
+int64_t column_chunk(int64_t N, int64_t K) {
+  const int64_t per_thread =
+      div_up(div_up(N, at::get_num_threads()), kStickCols) * kStickCols;
+  return std::min({std::max(per_thread, kMinChunkCols), max_n_chunk(K), N});
+}
+
+// Unstickifies an [S * rows, n] output into ``dest`` (rows of n elements), or
+// straight into ``out`` when the slice is full and n spans the output row.
+void unstick_slices(const uint8_t* o_buf, int64_t s0, int64_t S,
+                    const SlicePlan& p, int64_t M, int64_t n, int64_t n0,
+                    int64_t elem, zdnn_data_types type, uint8_t* out_ptr,
+                    int64_t out_row_bytes, uint8_t* dest, bool copy_rows) {
+  const int64_t o_slice_bytes = stick_bytes(p.rows, n);
+  for (int64_t s = 0; s < S; ++s) {
+    const int64_t r0 = (s0 + s) * p.rows;
+    const int64_t r = std::min(p.rows, M - r0);
+    ZTensor zs(ZDNN_2D, type, const_cast<uint8_t*>(o_buf) + s * o_slice_bytes,
+               true, p.rows, n);
+    if (copy_rows && r == p.rows && n * elem == out_row_bytes) {
+      check_output_unstick(zdnn_transform_origtensor(
+          &zs.zt, out_ptr + r0 * out_row_bytes + n0 * elem));
+      continue;
+    }
+    uint8_t* slot = dest + s * p.rows * n * elem;
+    check_output_unstick(zdnn_transform_origtensor(&zs.zt, slot));
+    if (copy_rows) {
+      uint8_t* out_rows = out_ptr + r0 * out_row_bytes + n0 * elem;
+      for (int64_t i = 0; i < r; ++i) {
+        std::memcpy(out_rows + i * out_row_bytes, slot + i * n * elem,
+                    n * elem);
+      }
+    }
+  }
+}
+
 // Shared GEMM: out = mat1 @ Wᵀ + b. When ``inv_rms`` is non-null each output
 // row is multiplied by inv_rms[row] during the unstick (the per-row factor of
 // an RMSNorm whose per-channel scale was folded into the weight at pack time).
@@ -690,81 +733,61 @@ void linear_core(const at::Tensor& out, const at::Tensor& mat1,
   const int64_t M = mat1.size(0);
   const int64_t K = mat1.size(1);
   const zdnn_data_types type = to_zdnn_type(mat1.scalar_type());
-  const int64_t n_chunk = std::min(max_n_chunk(K), N);
+  const int64_t n_chunk = column_chunk(N, K);
+  const int64_t chunks = div_up(N, n_chunk);
   const SlicePlan p = plan_slices(M, K, n_chunk);
   uint8_t* w_base = static_cast<uint8_t*>(packed.data_ptr());
   uint8_t* b_base = w_base + stick_bytes(K, N);
   const int64_t elem = mat1.element_size();
+  // Per chunk: the stickified output and the unstickified rows.
   const int64_t o_bytes = p.slices_per_call * stick_bytes(p.rows, n_chunk);
-  const int64_t n_bytes =
-      inv_rms != nullptr ? p.slices_per_call * p.rows * n_chunk * elem : 0;
-  uint8_t* a_buf = aligned_workspace(p.a_bytes + o_bytes + n_bytes);
-  uint8_t* o_buf = a_buf + p.a_bytes;
-  uint8_t* n_buf = o_buf + o_bytes;
+  const int64_t r_bytes = p.slices_per_call * p.rows * n_chunk * elem;
+  const int64_t c_bytes = div_up(o_bytes + r_bytes, kPageBytes) * kPageBytes;
+  uint8_t* a_buf = aligned_workspace(p.a_bytes + chunks * c_bytes);
+  uint8_t* c_base = a_buf + p.a_bytes;
   const uint8_t* x_ptr = static_cast<const uint8_t*>(mat1.data_ptr());
   const int64_t x_row_bytes = mat1.stride(0) * elem;
   uint8_t* out_ptr = static_cast<uint8_t*>(out.data_ptr());
   const int64_t out_row_bytes = out.stride(0) * elem;
+  const at::ScalarType dt = mat1.scalar_type();
 
   for (int64_t s0 = 0; s0 < p.num_slices; s0 += p.slices_per_call) {
     const int64_t S = std::min(p.slices_per_call, p.num_slices - s0);
     stickify_slices(s0, S, p, M, K, elem, x_row_bytes, x_ptr, a_buf, type);
 
-    ZTensor za(ZDNN_3DS, type, a_buf, true, S, p.rows, K);
-    for (int64_t n0 = 0; n0 < N; n0 += n_chunk) {
-      const int64_t n = std::min(n_chunk, N - n0);
-      const int64_t g = n0 / kStickCols;
-      ZTensor zw(ZDNN_2D, type, w_base + g * stick_bytes(K, kStickCols), true,
-                 K, n);
-      ZTensor zb(ZDNN_1D, type, b_base + g * kPageBytes, true, n);
-      ZTensor zo(ZDNN_3DS, type, o_buf, false, S, p.rows, n);
-      ZDNN_CHECK(zdnn_matmul_bcast_op(&za.zt, &zw.zt, &zb.zt,
-                                      MATMUL_BCAST_OP_ADDITION, &zo.zt));
-
-      const int64_t o_slice_bytes = stick_bytes(p.rows, n);
-      // Worker threads do not inherit InferenceMode, so ATen ops on the
-      // caller's tensors are avoided inside parallel regions.
-      at::parallel_for(0, S, 1, [&](int64_t begin, int64_t end) {
-        std::vector<uint8_t> dst;
-        for (int64_t s = begin; s < end; ++s) {
-          const int64_t r0 = (s0 + s) * p.rows;
-          const int64_t r = std::min(p.rows, M - r0);
-          ZTensor zs(ZDNN_2D, type, o_buf + s * o_slice_bytes, true, p.rows, n);
-          uint8_t* slot =
-              inv_rms != nullptr ? n_buf + s * p.rows * n * elem : nullptr;
-          if (inv_rms == nullptr && r == p.rows && n * elem == out_row_bytes) {
-            check_output_unstick(zdnn_transform_origtensor(
-                &zs.zt, out_ptr + r0 * out_row_bytes + n0 * elem));
-            continue;
-          }
-          uint8_t* dest = slot;
-          if (dest == nullptr) {
-            dst.resize(p.rows * n * elem);
-            dest = dst.data();
-          }
-          check_output_unstick(zdnn_transform_origtensor(&zs.zt, dest));
-          if (inv_rms == nullptr) {
-            uint8_t* out_rows = out_ptr + r0 * out_row_bytes + n0 * elem;
-            for (int64_t i = 0; i < r; ++i) {
-              std::memcpy(out_rows + i * out_row_bytes,
-                          dest + i * n * elem, n * elem);
-            }
-          }
+    // Worker threads do not inherit InferenceMode, so ATen ops on the
+    // caller's tensors are avoided inside parallel regions; nested
+    // parallel_for calls below run inline on the issuing thread.
+    at::parallel_for(0, chunks, 1, [&](int64_t begin, int64_t end) {
+      for (int64_t c = begin; c < end; ++c) {
+        const int64_t n0 = c * n_chunk;
+        const int64_t n = std::min(n_chunk, N - n0);
+        const int64_t g = n0 / kStickCols;
+        uint8_t* o_buf = c_base + c * c_bytes;
+        uint8_t* r_buf = o_buf + o_bytes;
+        ZTensor za(ZDNN_3DS, type, a_buf, true, S, p.rows, K);
+        ZTensor zw(ZDNN_2D, type, w_base + g * stick_bytes(K, kStickCols),
+                   true, K, n);
+        ZTensor zb(ZDNN_1D, type, b_base + g * kPageBytes, true, n);
+        ZTensor zo(ZDNN_3DS, type, o_buf, false, S, p.rows, n);
+        ZDNN_CHECK(zdnn_matmul_bcast_op(&za.zt, &zw.zt, &zb.zt,
+                                        MATMUL_BCAST_OP_ADDITION, &zo.zt));
+        unstick_slices(o_buf, s0, S, p, M, n, n0, elem, type, out_ptr,
+                       out_row_bytes, r_buf, inv_rms == nullptr);
+        if (inv_rms != nullptr) {
+          run_epilogue(r_buf, nullptr, out_ptr, s0, S, p.rows, M, n, n0, elem,
+                       out_row_bytes, inv_rms, dt, false);
         }
-      });
-      if (inv_rms != nullptr) {
-        run_epilogue(n_buf, nullptr, out_ptr, s0, S, p.rows, M, n, n0, elem,
-                     out_row_bytes, inv_rms, mat1.scalar_type(), false);
       }
-    }
+    });
   }
 }
 
 // Gated MLP epilogue: the weight is [2H, K] with the gate in rows [0, H) and the
 // up projection in [H, 2H); out[m, i] = silu(gate[m, i]) * up[m, i], each
-// pre-activation scaled by the folded RMSNorm's per-row 1/rms. Issuing the two
-// halves per column block keeps only a single [rows, n] temp, never the [M, 2H]
-// pre-activation.
+// pre-activation scaled by the folded RMSNorm's per-row 1/rms. Each column
+// chunk issues its gate and up halves and keeps only [rows, n] temps, never
+// the [M, 2H] pre-activation.
 void gated_impl(const at::Tensor& out, const at::Tensor& mat1,
                 const at::Tensor& packed, int64_t N, double eps) {
   TORCH_CHECK(N % 2 == 0, "zDNN linear: gated N must be even");
@@ -781,64 +804,54 @@ void gated_impl(const at::Tensor& out, const at::Tensor& mat1,
     return;
   }
   const zdnn_data_types type = to_zdnn_type(mat1.scalar_type());
-  const int64_t n_chunk = std::min(max_n_chunk(K), half);
+  // Chunks are whole 64-column groups (all but the last), as the up half's
+  // groups are addressed from ``half`` like the NNPA path always has.
+  const int64_t n_chunk = column_chunk(half, K);
+  const int64_t chunks = div_up(half, n_chunk);
   const SlicePlan p = plan_slices(M, K, n_chunk);
   uint8_t* w_base = static_cast<uint8_t*>(packed.data_ptr());
   uint8_t* b_base = w_base + stick_bytes(K, N);
   const int64_t elem = mat1.element_size();
   const int64_t o_bytes = p.slices_per_call * stick_bytes(p.rows, n_chunk);
   const int64_t g_bytes = p.slices_per_call * p.rows * n_chunk * elem;
-  uint8_t* a_buf = aligned_workspace(p.a_bytes + o_bytes + 2 * g_bytes);
-  uint8_t* o_buf = a_buf + p.a_bytes;
-  uint8_t* g_buf = o_buf + o_bytes;
-  uint8_t* u_buf = g_buf + g_bytes;
+  const int64_t c_bytes =
+      div_up(o_bytes + 2 * g_bytes, kPageBytes) * kPageBytes;
+  uint8_t* a_buf = aligned_workspace(p.a_bytes + chunks * c_bytes);
+  uint8_t* c_base = a_buf + p.a_bytes;
   const uint8_t* x_ptr = static_cast<const uint8_t*>(mat1.data_ptr());
   const int64_t x_row_bytes = mat1.stride(0) * elem;
   uint8_t* out_ptr = static_cast<uint8_t*>(out.data_ptr());
   const int64_t out_row_bytes = out.stride(0) * elem;
   const std::vector<float> inv = row_inv_rms(mat1, eps);
+  const at::ScalarType dt = mat1.scalar_type();
 
   for (int64_t s0 = 0; s0 < p.num_slices; s0 += p.slices_per_call) {
     const int64_t S = std::min(p.slices_per_call, p.num_slices - s0);
     stickify_slices(s0, S, p, M, K, elem, x_row_bytes, x_ptr, a_buf, type);
-    ZTensor za(ZDNN_3DS, type, a_buf, true, S, p.rows, K);
 
-    for (int64_t i0 = 0; i0 < half; i0 += n_chunk) {
-      const int64_t n = std::min(n_chunk, half - i0);
-      const int64_t gg = i0 / kStickCols;
-      const int64_t gu = (half + i0) / kStickCols;
-      ZTensor zo(ZDNN_3DS, type, o_buf, false, S, p.rows, n);
-      const int64_t o_slice_bytes = stick_bytes(p.rows, n);
-      const int64_t s_stride = p.rows * n * elem;
-
-      ZTensor zwg(ZDNN_2D, type, w_base + gg * stick_bytes(K, kStickCols), true,
-                  K, n);
-      ZTensor zbg(ZDNN_1D, type, b_base + gg * kPageBytes, true, n);
-      ZDNN_CHECK(zdnn_matmul_bcast_op(&za.zt, &zwg.zt, &zbg.zt,
-                                      MATMUL_BCAST_OP_ADDITION, &zo.zt));
-      at::parallel_for(0, S, 1, [&](int64_t begin, int64_t end) {
-        for (int64_t s = begin; s < end; ++s) {
-          ZTensor zs(ZDNN_2D, type, o_buf + s * o_slice_bytes, true, p.rows, n);
-          check_output_unstick(
-              zdnn_transform_origtensor(&zs.zt, g_buf + s * s_stride));
+    at::parallel_for(0, chunks, 1, [&](int64_t begin, int64_t end) {
+      for (int64_t c = begin; c < end; ++c) {
+        const int64_t i0 = c * n_chunk;
+        const int64_t n = std::min(n_chunk, half - i0);
+        uint8_t* o_buf = c_base + c * c_bytes;
+        uint8_t* g_buf = o_buf + o_bytes;
+        uint8_t* u_buf = g_buf + g_bytes;
+        ZTensor za(ZDNN_3DS, type, a_buf, true, S, p.rows, K);
+        ZTensor zo(ZDNN_3DS, type, o_buf, false, S, p.rows, n);
+        for (int64_t h = 0; h < 2; ++h) {
+          const int64_t g = (h * half + i0) / kStickCols;
+          ZTensor zw(ZDNN_2D, type, w_base + g * stick_bytes(K, kStickCols),
+                     true, K, n);
+          ZTensor zb(ZDNN_1D, type, b_base + g * kPageBytes, true, n);
+          ZDNN_CHECK(zdnn_matmul_bcast_op(&za.zt, &zw.zt, &zb.zt,
+                                          MATMUL_BCAST_OP_ADDITION, &zo.zt));
+          unstick_slices(o_buf, s0, S, p, M, n, i0, elem, type, out_ptr,
+                         out_row_bytes, h == 0 ? g_buf : u_buf, false);
         }
-      });
-
-      ZTensor zwu(ZDNN_2D, type, w_base + gu * stick_bytes(K, kStickCols), true,
-                  K, n);
-      ZTensor zbu(ZDNN_1D, type, b_base + gu * kPageBytes, true, n);
-      ZDNN_CHECK(zdnn_matmul_bcast_op(&za.zt, &zwu.zt, &zbu.zt,
-                                      MATMUL_BCAST_OP_ADDITION, &zo.zt));
-      at::parallel_for(0, S, 1, [&](int64_t begin, int64_t end) {
-        for (int64_t s = begin; s < end; ++s) {
-          ZTensor zs(ZDNN_2D, type, o_buf + s * o_slice_bytes, true, p.rows, n);
-          check_output_unstick(
-              zdnn_transform_origtensor(&zs.zt, u_buf + s * s_stride));
-        }
-      });
-      run_epilogue(g_buf, u_buf, out_ptr, s0, S, p.rows, M, n, i0, elem,
-                   out_row_bytes, inv.data(), mat1.scalar_type(), true);
-    }
+        run_epilogue(g_buf, u_buf, out_ptr, s0, S, p.rows, M, n, i0, elem,
+                     out_row_bytes, inv.data(), dt, true);
+      }
+    });
   }
 }
 
