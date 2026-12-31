@@ -39,6 +39,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -285,13 +286,16 @@ uint16_t stick_bits(float v) {
   return bits;
 }
 
+// C is the KV cache element: fp16, or fp32 for the host draft's cache, which
+// zDNN takes as an FP32 pre-transformed tensor.
+template <typename C>
 struct PrefillArgs {
   const c10::Half* q;
   int64_t q_tok, q_head;
   c10::Half* out;
   int64_t o_tok, o_head;
-  const c10::Half* k_cache;
-  const c10::Half* v_cache;
+  const C* k_cache;
+  const C* v_cache;
   int64_t c_page, c_slot, c_head;
   const int32_t* block_table;
   int64_t bt_stride, block_size;
@@ -307,7 +311,10 @@ struct PrefillUnit {
   int64_t req, kvh, tile_begin, tile_end;
 };
 
-void prefill_unit(const PrefillArgs& a, const PrefillUnit& u) {
+template <typename C>
+void prefill_unit(const PrefillArgs<C>& a, const PrefillUnit& u) {
+  constexpr zdnn_data_types kCacheType =
+      std::is_same_v<C, float> ? FP32 : FP16;
   const int64_t q0 = a.qsl[u.req];
   const int64_t Q = a.qsl[u.req + 1] - q0;
   const int64_t base = a.lens[u.req] - Q;  // keys before the chunk
@@ -330,7 +337,9 @@ void prefill_unit(const PrefillArgs& a, const PrefillUnit& u) {
   // The K and V staging copies are consumed by their transforms before the
   // tiles reuse the space for Q and the output.
   const int64_t stage_bytes =
-      round_up(std::max({Dm * W * 2, W * D * 2, R * Dm * 4 + R * D * 4,
+      round_up(std::max({Dm * W * static_cast<int64_t>(sizeof(C)),
+                         W * D * static_cast<int64_t>(sizeof(C)),
+                         R * Dm * 4 + R * D * 4,
                          std::max(W, D) * 4}),
                kPageBytes);
   uint8_t* p = workspace(kt_bytes + v_bytes + q_bytes + 2 * s_bytes + o_bytes +
@@ -345,10 +354,10 @@ void prefill_unit(const PrefillArgs& a, const PrefillUnit& u) {
   uint8_t* bd_buf = bw_buf + bw_bytes;
   uint8_t* stage = bd_buf + bd_bytes;
 
-  // Kᵀ (Dm, W) in fp16: the keys transposed, zero mask rows.
-  auto* kt_s = reinterpret_cast<c10::Half*>(stage);
+  // Kᵀ (Dm, W) in the cache dtype: the keys transposed, zero mask rows.
+  auto* kt_s = reinterpret_cast<C*>(stage);
   constexpr int64_t kKeys = 32;
-  const c10::Half* keys[kKeys];
+  const C* keys[kKeys];
   for (int64_t j0 = 0; j0 < W; j0 += kKeys) {
     const int64_t n = std::min(kKeys, W - j0);
     for (int64_t j = 0; j < n; ++j) {
@@ -359,30 +368,30 @@ void prefill_unit(const PrefillArgs& a, const PrefillUnit& u) {
                 u.kvh * a.c_head;
     }
     for (int64_t d = 0; d < D; ++d) {
-      c10::Half* row = kt_s + d * W + j0;
+      C* row = kt_s + d * W + j0;
       for (int64_t j = 0; j < n; ++j) {
         row[j] = keys[j][d];
       }
     }
   }
   std::memset(static_cast<void*>(kt_s + D * W), 0,
-              (Dm - D) * W * sizeof(c10::Half));
-  ZTensor zkt(FP16, ZDNN_3DS, kt_buf, false, 1, Dm, W);
+              (Dm - D) * W * sizeof(C));
+  ZTensor zkt(kCacheType, ZDNN_3DS, kt_buf, false, 1, Dm, W);
   TORCH_CHECK(static_cast<int64_t>(zkt.zt.buffer_size) == kt_bytes,
               "zDNN attention: unexpected stickified K size");
   ZDNN_ATTN_CHECK(zdnn_transform_ztensor(&zkt.zt, kt_s));
 
-  // V (W, D) in fp16.
-  auto* v_s = reinterpret_cast<c10::Half*>(stage);
+  // V (W, D) in the cache dtype.
+  auto* v_s = reinterpret_cast<C*>(stage);
   for (int64_t pos = 0; pos < W; ++pos) {
     const int64_t page =
         a.block_table[u.req * a.bt_stride + pos / a.block_size];
     std::memcpy(static_cast<void*>(v_s + pos * D),
                 a.v_cache + page * a.c_page + (pos % a.block_size) * a.c_slot +
                     u.kvh * a.c_head,
-                D * sizeof(c10::Half));
+                D * sizeof(C));
   }
-  ZTensor zv(FP16, ZDNN_3DS, v_buf, false, 1, W, D);
+  ZTensor zv(kCacheType, ZDNN_3DS, v_buf, false, 1, W, D);
   ZDNN_ATTN_CHECK(zdnn_transform_ztensor(&zv.zt, v_s));
 
   auto* zeros = reinterpret_cast<float*>(stage);
@@ -477,9 +486,13 @@ void zdnn_prefill_attention(at::Tensor& out, const at::Tensor& query,
               "zDNN attention: K and V caches must match");
   for (const at::Tensor* t : {static_cast<const at::Tensor*>(&out), &query,
                               &key_cache, &value_cache}) {
-    TORCH_CHECK(t->scalar_type() == at::kHalf && t->stride(-1) == 1,
-                "zDNN attention: fp16 tensors with a unit last stride expected");
+    TORCH_CHECK(t->stride(-1) == 1, "zDNN attention: unit last stride expected");
   }
+  const auto cache_dtype = key_cache.scalar_type();
+  TORCH_CHECK(query.scalar_type() == at::kHalf && out.scalar_type() == at::kHalf &&
+                  value_cache.scalar_type() == cache_dtype &&
+                  (cache_dtype == at::kHalf || cache_dtype == at::kFloat),
+              "zDNN attention: fp16 query and out, fp16 or fp32 caches expected");
   for (const at::Tensor* t : {&block_table, &query_start_loc, &seq_lens}) {
     TORCH_CHECK(t->scalar_type() == at::kInt && t->is_contiguous(),
                 "zDNN attention: int32 contiguous metadata expected");
@@ -533,31 +546,39 @@ void zdnn_prefill_attention(at::Tensor& out, const at::Tensor& query,
   }
 
   static const uint16_t masked = stick_bits(kMasked);
-  const PrefillArgs args{
-      query.data_ptr<c10::Half>(),
-      query.stride(0),
-      query.stride(1),
-      out.data_ptr<c10::Half>(),
-      out.stride(0),
-      out.stride(1),
-      key_cache.data_ptr<c10::Half>(),
-      value_cache.data_ptr<c10::Half>(),
-      key_cache.stride(0),
-      key_cache.stride(1),
-      key_cache.stride(2),
-      block_table.data_ptr<int32_t>(),
-      block_table.stride(0),
-      block_size,
-      qsl,
-      lens,
-      G,
-      D,
-      static_cast<float>(scale),
-      masked};
-  at::parallel_for(0, static_cast<int64_t>(units.size()), 1,
-                   [&](int64_t begin, int64_t end) {
-                     for (int64_t i = begin; i < end; ++i) {
-                       prefill_unit(args, units[i]);
-                     }
-                   });
+  auto run = [&](auto cache_tag) {
+    using C = decltype(cache_tag);
+    const PrefillArgs<C> args{
+        query.data_ptr<c10::Half>(),
+        query.stride(0),
+        query.stride(1),
+        out.data_ptr<c10::Half>(),
+        out.stride(0),
+        out.stride(1),
+        key_cache.data_ptr<C>(),
+        value_cache.data_ptr<C>(),
+        key_cache.stride(0),
+        key_cache.stride(1),
+        key_cache.stride(2),
+        block_table.data_ptr<int32_t>(),
+        block_table.stride(0),
+        block_size,
+        qsl,
+        lens,
+        G,
+        D,
+        static_cast<float>(scale),
+        masked};
+    at::parallel_for(0, static_cast<int64_t>(units.size()), 1,
+                     [&](int64_t begin, int64_t end) {
+                       for (int64_t i = begin; i < end; ++i) {
+                         prefill_unit(args, units[i]);
+                       }
+                     });
+  };
+  if (cache_dtype == at::kFloat) {
+    run(float{});
+  } else {
+    run(c10::Half{});
+  }
 }

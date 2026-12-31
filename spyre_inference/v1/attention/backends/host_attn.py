@@ -154,11 +154,15 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
         cls, num_blocks: int, spec: AttentionSpec, device: torch.device
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # The kernel addresses storage as [page, token, head, head_size]; every
-        # slot is written before it is read, so empty pages are enough.
+        # slot is written before it is read, so empty pages are enough. Half
+        # pages are kept in fp32: s390x has no fp16 arithmetic, so the kernels
+        # would widen every key and value on every read, and the widening on
+        # write is exact. Host memory, not the card's, holds them.
+        dtype = torch.float32 if spec.dtype in (torch.float16, torch.bfloat16) else spec.dtype
         shape = (num_blocks, spec.block_size, spec.num_kv_heads, spec.head_size)
         return (
-            torch.empty(shape, dtype=spec.dtype),
-            torch.empty(shape, dtype=spec.dtype),
+            torch.empty(shape, dtype=dtype),
+            torch.empty(shape, dtype=dtype),
         )
 
     @classmethod
@@ -415,11 +419,11 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
         seq_lens = attn_metadata.seq_lens.cpu().tolist()
         block_table = attn_metadata.block_table
         block_size = key_cache.shape[1]
-        use_kernel = self.use_host_kernel and query.dtype == key_cache.dtype
+        use_kernel = self.use_host_kernel and key_cache.dtype in (query.dtype, torch.float32)
         use_nnpa_prefill = (
             self.use_nnpa_prefill
             and query.dtype == torch.float16
-            and key_cache.dtype == torch.float16
+            and key_cache.dtype in (torch.float16, torch.float32)
         )
         kernel_requests = False
         kernel_max_query_len = HOST_KERNEL_MAX_QUERY_TOKENS

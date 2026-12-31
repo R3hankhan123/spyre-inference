@@ -172,8 +172,8 @@ FORCE_INLINE void transpose_block(const float* kb, float* kt, int64_t D) {
 // keys [max(0, end - window), end) with end = seq_len - qlen + i + 1.
 // Keys [t_begin, t_end) only. With ``part`` non-null the unnormalized state
 // is stored there per row as [max, sum, acc[D]] instead of writing ``out``.
-template <typename T>
-void attend(const T* q, T* out, const T* k_cache, const T* v_cache,
+template <typename T, typename C>
+void attend(const T* q, T* out, const C* k_cache, const C* v_cache,
             const int32_t* bt_row, int64_t q_start, int64_t qlen,
             int64_t seq_len, int64_t kvh, const Layout& L, int64_t t_begin,
             int64_t t_end, float* part) {
@@ -371,9 +371,12 @@ void host_paged_attention(at::Tensor& out, const at::Tensor& query,
                   key_cache.stride(3) == 1,
               "host attention: head_size must be contiguous");
   const auto dtype = query.scalar_type();
-  TORCH_CHECK(out.scalar_type() == dtype && key_cache.scalar_type() == dtype &&
-                  value_cache.scalar_type() == dtype,
-              "host attention: query, out and caches must share a dtype");
+  const auto cache_dtype = key_cache.scalar_type();
+  // An fp32 cache (the host draft's) is read as is, with no per-read widening.
+  TORCH_CHECK(out.scalar_type() == dtype && value_cache.scalar_type() == cache_dtype &&
+                  (cache_dtype == dtype || cache_dtype == at::kFloat),
+              "host attention: query and out must share a dtype, and the caches "
+              "that dtype or fp32");
   for (const at::Tensor* t : {&block_table, &query_start_loc, &seq_lens}) {
     TORCH_CHECK(t->scalar_type() == at::kInt && t->is_contiguous(),
                 "host attention: metadata must be contiguous int32");
@@ -463,12 +466,13 @@ void host_paged_attention(at::Tensor& out, const at::Tensor& query,
   }
   std::vector<float> parts(part_floats);
 
-  auto run = [&](auto tag) {
+  auto run = [&](auto tag, auto cache_tag) {
     using T = decltype(tag);
+    using C = decltype(cache_tag);
     const T* q = query.data_ptr<T>();
     T* o = out.data_ptr<T>();
-    const T* kc = key_cache.data_ptr<T>();
-    const T* vc = value_cache.data_ptr<T>();
+    const C* kc = key_cache.data_ptr<C>();
+    const C* vc = value_cache.data_ptr<C>();
     at::parallel_for(0, items.size(), 1, [&](int64_t begin, int64_t end) {
       for (int64_t w = begin; w < end; ++w) {
         const Item& it = items[w];
@@ -479,7 +483,7 @@ void host_paged_attention(at::Tensor& out, const at::Tensor& query,
                  it.split * qlen * L.G * (D + 2);
         }
         // Tokens [i_begin, i_end) of the span see the keys of a span ending at i_end.
-        attend<T>(q, o, kc, vc, bt + it.req * L.bt_stride, qsl[it.req] + it.i_begin,
+        attend<T, C>(q, o, kc, vc, bt + it.req * L.bt_stride, qsl[it.req] + it.i_begin,
                   it.i_end - it.i_begin, lens[it.req] - (qlen - it.i_end), it.kvh, L,
                   it.t_begin, it.t_end, part);
       }
@@ -496,15 +500,17 @@ void host_paged_attention(at::Tensor& out, const at::Tensor& query,
     });
   };
 
+  const bool fp32_cache = cache_dtype == at::kFloat;
   switch (dtype) {
     case at::kHalf:
-      run(c10::Half{});
+      fp32_cache ? run(c10::Half{}, float{}) : run(c10::Half{}, c10::Half{});
       break;
     case at::kBFloat16:
-      run(c10::BFloat16{});
+      fp32_cache ? run(c10::BFloat16{}, float{})
+                 : run(c10::BFloat16{}, c10::BFloat16{});
       break;
     case at::kFloat:
-      run(float{});
+      run(float{}, float{});
       break;
     default:
       TORCH_CHECK(false, "host attention: unsupported dtype ", dtype);

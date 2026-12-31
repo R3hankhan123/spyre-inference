@@ -441,6 +441,52 @@ def test_host_kernel_reads_fp16_zeros_and_subnormals():
     torch.testing.assert_close(output[0, 0].float(), expected, atol=1e-3, rtol=1e-3)
 
 
+@pytest.mark.skipif(not host_attention_available(), reason="host attention kernel is unavailable")
+@pytest.mark.parametrize("threads", [1, 16])
+def test_host_kernel_fp32_cache_matches_fp16_cache(threads):
+    # The host draft keeps its pages in fp32, widened exactly on write, so the
+    # kernel must give bit-identical outputs from them: decode rows, speculative
+    # spans, a prompt chunk split along the queries, and a long context split
+    # along the keys at 16 threads.
+    torch.manual_seed(0)
+    num_heads, num_kv_heads, head_size, block_size = 32, 8, 128, 16
+    query_lens = [1, 4, 40, 1]
+    seq_lens = [9, 300, 120, 2000]
+    qsl, key_cache, value_cache, block_table = _paged_case(
+        query_lens, seq_lens, num_heads, num_kv_heads, head_size, block_size
+    )
+    query = torch.randn(qsl[-1], num_heads, head_size).half()
+    args = (
+        block_table,
+        torch.tensor(qsl, dtype=torch.int32),
+        torch.tensor(seq_lens, dtype=torch.int32),
+        head_size**-0.5,
+        0,
+        max(query_lens),
+    )
+    previous = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        from_half = torch.full_like(query, 7.0)
+        host_paged_attention(from_half, query, key_cache, value_cache, *args)
+        from_float = torch.full_like(query, 7.0)
+        host_paged_attention(from_float, query, key_cache.float(), value_cache.float(), *args)
+    finally:
+        torch.set_num_threads(previous)
+    assert torch.equal(from_float, from_half)
+
+
+def test_host_pages_hold_half_kv_in_fp32():
+    impl = HostAttentionBackendImpl(num_heads=2, head_size=16, scale=0.25, num_kv_heads=1)
+    for dtype in (torch.float16, torch.bfloat16):
+        spec = SimpleNamespace(block_size=4, num_kv_heads=1, head_size=16, dtype=dtype)
+        key_cache, value_cache = impl.allocate_pages(
+            3, cast(AttentionSpec, spec), torch.device("cpu")
+        )
+        assert key_cache.dtype == value_cache.dtype == torch.float32
+        assert key_cache.shape == (3, 4, 1, 16)
+
+
 def _paged_case(query_lens, seq_lens, num_heads, num_kv_heads, head_size, block_size):
     qsl = [0]
     for n in query_lens:
@@ -502,7 +548,33 @@ def test_nnpa_prefill_attention_matches_reference(threads):
             assert (output[rows] == 7.0).all()
 
 
-def test_prompt_chunks_route_to_nnpa_and_short_spans_stay_on_host(monkeypatch):
+@pytest.mark.skipif(not nnpa_prefill_attention_available(), reason="zDNN NNPA is unavailable")
+def test_nnpa_prefill_attention_fp32_cache_matches_fp16_cache():
+    # fp16 values reach DLFLOAT16 the same from an FP16 or an FP32 staging copy.
+    torch.manual_seed(0)
+    num_heads, num_kv_heads, head_size, block_size = 32, 8, 128, 16
+    query_lens = [200, 1, 64]
+    seq_lens = [461, 90, 64]
+    qsl, key_cache, value_cache, block_table = _paged_case(
+        query_lens, seq_lens, num_heads, num_kv_heads, head_size, block_size
+    )
+    query = torch.randn(qsl[-1], num_heads, head_size).half()
+    args = (
+        block_table,
+        torch.tensor(qsl, dtype=torch.int32),
+        torch.tensor(seq_lens, dtype=torch.int32),
+        head_size**-0.5,
+        17,
+    )
+    from_half = torch.full_like(query, 7.0)
+    nnpa_prefill_attention(from_half, query, key_cache, value_cache, *args)
+    from_float = torch.full_like(query, 7.0)
+    nnpa_prefill_attention(from_float, query, key_cache.float(), value_cache.float(), *args)
+    assert torch.equal(from_float, from_half)
+
+
+@pytest.mark.parametrize("cache_dtype", [torch.float16, torch.float32])
+def test_prompt_chunks_route_to_nnpa_and_short_spans_stay_on_host(monkeypatch, cache_dtype):
     # A prompt chunk goes to the NNPA kernel and only it; the decode and
     # speculative spans take the host path. A reference stands in for the
     # kernel so this runs on any host.
@@ -513,6 +585,7 @@ def test_prompt_chunks_route_to_nnpa_and_short_spans_stay_on_host(monkeypatch):
     qsl, key_cache, value_cache, block_table = _paged_case(
         query_lens, seq_lens, num_heads, num_kv_heads, head_size, block_size
     )
+    key_cache, value_cache = key_cache.to(cache_dtype), value_cache.to(cache_dtype)
     scale = head_size**-0.5
     calls = []
 
