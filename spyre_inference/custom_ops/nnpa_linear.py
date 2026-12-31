@@ -52,6 +52,11 @@ def nnpa_attention_available() -> bool:
     return nnpa_linear_available() and hasattr(torch.ops._spyre_zdnn, "zdnn_attention")
 
 
+def nnpa_prefill_attention_available() -> bool:
+    """True when ``_C_ZDNN`` provides the prompt-chunk attention kernel and the NNPA exists."""
+    return nnpa_linear_available() and hasattr(torch.ops._spyre_zdnn, "zdnn_prefill_attention")
+
+
 def host_attention_available() -> bool:
     """True when ``_C_ZDNN`` provides the host paged-attention kernel."""
     _ensure_extension()
@@ -112,6 +117,33 @@ def host_paged_attention(
         float(scale),
         int(sliding_window),
         int(max_query_len),
+    )
+
+
+def nnpa_prefill_attention(
+    out: torch.Tensor,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    scale: float,
+    min_query_len: int,
+) -> None:
+    """Causal paged attention on the NNPA for every request whose query has at
+    least ``min_query_len`` tokens; the other requests' rows of ``out`` are
+    untouched. fp16 query, output and caches only; no sliding window."""
+    torch.ops._spyre_zdnn.zdnn_prefill_attention(  # ty: ignore[invalid-argument-type]
+        out,
+        query,
+        key_cache,
+        value_cache,
+        block_table.to(torch.int32).contiguous(),
+        query_start_loc.to(torch.int32).contiguous(),
+        seq_lens.to(torch.int32).contiguous(),
+        float(scale),
+        int(min_query_len),
     )
 
 

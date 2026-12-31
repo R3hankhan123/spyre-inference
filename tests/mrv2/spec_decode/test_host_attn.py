@@ -25,6 +25,8 @@ from spyre_inference.custom_ops.nnpa_linear import (
     host_paged_attention,
     nnpa_attention,
     nnpa_attention_available,
+    nnpa_prefill_attention,
+    nnpa_prefill_attention_available,
 )
 from spyre_inference.v1.attention.backends import host_attn
 from spyre_inference.v1.attention.backends.host_attn import (
@@ -437,3 +439,111 @@ def test_host_kernel_reads_fp16_zeros_and_subnormals():
     scores = key_cache[0, :, 0].float() @ query[0, 0].float()
     expected = torch.softmax(scores, 0) @ value_cache[0, :, 0].float()
     torch.testing.assert_close(output[0, 0].float(), expected, atol=1e-3, rtol=1e-3)
+
+
+def _paged_case(query_lens, seq_lens, num_heads, num_kv_heads, head_size, block_size):
+    qsl = [0]
+    for n in query_lens:
+        qsl.append(qsl[-1] + n)
+    pages = [(n + block_size - 1) // block_size for n in seq_lens]
+    key_cache = torch.randn(sum(pages), block_size, num_kv_heads, head_size).half()
+    value_cache = torch.randn(sum(pages), block_size, num_kv_heads, head_size).half()
+    order = torch.randperm(sum(pages), dtype=torch.int32)
+    block_table = torch.zeros(len(seq_lens), max(pages), dtype=torch.int32)
+    used = 0
+    for req, n in enumerate(pages):
+        block_table[req, :n] = order[used : used + n]
+        used += n
+    return qsl, key_cache, value_cache, block_table
+
+
+@pytest.mark.skipif(not nnpa_prefill_attention_available(), reason="zDNN NNPA is unavailable")
+@pytest.mark.parametrize("threads", [1, 8, 64])
+def test_nnpa_prefill_attention_matches_reference(threads):
+    # Chunks crossing 64-token tiles, one starting its sequence, one at the
+    # 17-token minimum, next to spans the kernel must leave alone; 64 threads
+    # split each chunk's tiles into groups.
+    torch.manual_seed(0)
+    num_heads, num_kv_heads, head_size, block_size = 32, 8, 128, 16
+    query_lens = [200, 1, 64, 17, 5, 130]
+    seq_lens = [461, 90, 64, 300, 40, 1000]
+    qsl, key_cache, value_cache, block_table = _paged_case(
+        query_lens, seq_lens, num_heads, num_kv_heads, head_size, block_size
+    )
+    fused = torch.randn(qsl[-1], 3 * num_heads * head_size).half()
+    query = fused[:, : num_heads * head_size].view(-1, num_heads, head_size)
+    output = torch.full((qsl[-1], num_heads, head_size), 7.0, dtype=torch.float16)
+    scale = head_size**-0.5
+
+    previous = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        nnpa_prefill_attention(
+            output,
+            query,
+            key_cache,
+            value_cache,
+            block_table,
+            torch.tensor(qsl, dtype=torch.int32),
+            torch.tensor(seq_lens, dtype=torch.int32),
+            scale,
+            17,
+        )
+    finally:
+        torch.set_num_threads(previous)
+
+    expected = _paged_reference(query, key_cache, value_cache, block_table, qsl, seq_lens, scale, 0)
+    for req, n in enumerate(query_lens):
+        rows = slice(qsl[req], qsl[req + 1])
+        if n >= 17:
+            # DLFLOAT16 keeps about 9 mantissa bits through every stage.
+            torch.testing.assert_close(output[rows].float(), expected[rows], atol=3e-2, rtol=3e-2)
+        else:
+            assert (output[rows] == 7.0).all()
+
+
+def test_prompt_chunks_route_to_nnpa_and_short_spans_stay_on_host(monkeypatch):
+    # A prompt chunk goes to the NNPA kernel and only it; the decode and
+    # speculative spans take the host path. A reference stands in for the
+    # kernel so this runs on any host.
+    torch.manual_seed(0)
+    num_heads, num_kv_heads, head_size, block_size = 8, 2, 16, 4
+    query_lens = [20, 1, 3]
+    seq_lens = [27, 9, 12]
+    qsl, key_cache, value_cache, block_table = _paged_case(
+        query_lens, seq_lens, num_heads, num_kv_heads, head_size, block_size
+    )
+    scale = head_size**-0.5
+    calls = []
+
+    def fake_prefill(out, query, k, v, bt, qsl_t, lens_t, scale_, min_query_len):
+        calls.append(min_query_len)
+        qsl_l, lens_l = qsl_t.tolist(), lens_t.tolist()
+        expected = _paged_reference(query, k, v, bt, qsl_l, lens_l, scale_, 0)
+        for req in range(len(lens_l)):
+            if qsl_l[req + 1] - qsl_l[req] >= min_query_len:
+                rows = slice(qsl_l[req], qsl_l[req + 1])
+                out[rows] = expected[rows].to(out.dtype)
+
+    monkeypatch.setattr(host_attn, "nnpa_prefill_attention_available", lambda: True)
+    monkeypatch.setattr(host_attn, "nnpa_prefill_attention", fake_prefill)
+    impl = HostAttentionBackendImpl(
+        num_heads=num_heads, head_size=head_size, scale=scale, num_kv_heads=num_kv_heads
+    )
+    assert impl.use_nnpa_prefill
+
+    query = torch.randn(qsl[-1], num_heads, head_size).half()
+    output = torch.full_like(query, 7.0)
+    metadata = HostAttentionMetadata(
+        num_actual_tokens=qsl[-1],
+        query_start_loc=torch.tensor(qsl, dtype=torch.int32),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+        block_table=block_table,
+        slot_mapping=torch.full((qsl[-1],), -1, dtype=torch.int64),
+        max_query_len=max(query_lens),
+    )
+    impl.forward(None, query, None, None, (key_cache, value_cache), metadata, output)
+
+    assert calls == [host_attn.HOST_KERNEL_MAX_QUERY_TOKENS + 1]
+    expected = _paged_reference(query, key_cache, value_cache, block_table, qsl, seq_lens, scale, 0)
+    torch.testing.assert_close(output.float(), expected, atol=2e-3, rtol=2e-3)

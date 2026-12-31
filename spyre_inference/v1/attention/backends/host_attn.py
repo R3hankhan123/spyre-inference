@@ -21,7 +21,10 @@ request. It deliberately supports one page layout, ``LBHNC``, and no CUDA graphs
 
 When ``_C_ZDNN`` provides it, decode tokens and spans of at most
 ``HOST_KERNEL_MAX_QUERY_TOKENS`` (a speculative step's accepted tokens) run in
-one C++ call that reads K/V straight from the pages; longer prefills use SDPA.
+one C++ call that reads K/V straight from the pages. Longer spans (prompt
+chunks) run on the NNPA when it is there and the cache is fp16 with no sliding
+window, else in the same host kernel, which splits them along the queries; SDPA
+is left for builds without the kernels.
 
 With ``use_nnpa`` the decode tokens and short prefills run QKᵀ, softmax and PV
 on the NNPA through zDNN instead. Each query token becomes its own stack entry
@@ -52,6 +55,8 @@ from spyre_inference.custom_ops.nnpa_linear import (
     host_paged_attention,
     nnpa_attention,
     nnpa_attention_available,
+    nnpa_prefill_attention,
+    nnpa_prefill_attention_available,
 )
 
 NNPA_MAX_PREFILL_TOKENS = 16
@@ -124,6 +129,11 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
             )
         self.use_nnpa = use_nnpa
         self.use_host_kernel = not use_nnpa and head_size % 16 == 0 and host_attention_available()
+        # Prompt chunks: Q·Kᵀ and P·V of a 512-token chunk are far more work
+        # than the host cores do quickly, and the NNPA does it per tile.
+        self.use_nnpa_prefill = (
+            not use_nnpa and not sliding_window and nnpa_prefill_attention_available()
+        )
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError("HostAttentionBackendImpl supports decoder attention")
         if alibi_slopes or sinks is not None:
@@ -406,7 +416,14 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
         block_table = attn_metadata.block_table
         block_size = key_cache.shape[1]
         use_kernel = self.use_host_kernel and query.dtype == key_cache.dtype
+        use_nnpa_prefill = (
+            self.use_nnpa_prefill
+            and query.dtype == torch.float16
+            and key_cache.dtype == torch.float16
+        )
         kernel_requests = False
+        kernel_max_query_len = HOST_KERNEL_MAX_QUERY_TOKENS
+        nnpa_prefill = False
         decode_requests: list[tuple[int, int, int]] = []
         nnpa_requests: list[tuple[int, int, int, int]] = []
         for req in range(len(seq_lens)):
@@ -417,6 +434,11 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
             seq_len = int(seq_lens[req])
             if use_kernel and query_len <= HOST_KERNEL_MAX_QUERY_TOKENS:
                 kernel_requests = True
+            elif use_nnpa_prefill and query_len > HOST_KERNEL_MAX_QUERY_TOKENS:
+                nnpa_prefill = True
+            elif use_kernel:
+                kernel_requests = True
+                kernel_max_query_len = max(kernel_max_query_len, query_len)
             elif self.use_nnpa and query_len <= NNPA_MAX_PREFILL_TOKENS:
                 nnpa_requests.append((req, start, end, seq_len))
             elif query_len == 1:
@@ -445,7 +467,19 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
                 attn_metadata.seq_lens,
                 self.scale,
                 self.sliding_window or 0,
-                HOST_KERNEL_MAX_QUERY_TOKENS,
+                kernel_max_query_len,
+            )
+        if nnpa_prefill:
+            nnpa_prefill_attention(
+                output.view(-1, self.num_heads, self.head_size),
+                query.view(-1, self.num_heads, self.head_size),
+                key_cache,
+                value_cache,
+                block_table,
+                attn_metadata.query_start_loc,
+                attn_metadata.seq_lens,
+                self.scale,
+                HOST_KERNEL_MAX_QUERY_TOKENS + 1,
             )
         if decode_requests:
             self._forward_decode(

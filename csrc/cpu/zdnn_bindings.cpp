@@ -37,6 +37,13 @@ void zdnn_weight_packed_linear_gated(at::Tensor& out, const at::Tensor& mat1,
                                      double eps);
 at::Tensor zdnn_attention(const at::Tensor& q, const at::Tensor& kt,
                           const at::Tensor& v, const at::Tensor& mask);
+void zdnn_prefill_attention(at::Tensor& out, const at::Tensor& query,
+                            const at::Tensor& key_cache,
+                            const at::Tensor& value_cache,
+                            const at::Tensor& block_table,
+                            const at::Tensor& query_start_loc,
+                            const at::Tensor& seq_lens, double scale,
+                            int64_t min_query_len);
 void host_paged_attention(at::Tensor& out, const at::Tensor& query,
                           const at::Tensor& key_cache,
                           const at::Tensor& value_cache,
@@ -81,6 +88,11 @@ TORCH_LIBRARY(_spyre_zdnn, ops) {
            &zdnn_weight_packed_linear_gated);
   ops.def("zdnn_attention(Tensor q, Tensor kt, Tensor v, Tensor mask) -> Tensor");
   ops.impl("zdnn_attention", torch::kCPU, &zdnn_attention);
+  ops.def(
+      "zdnn_prefill_attention(Tensor(a0!) out, Tensor query, Tensor key_cache, "
+      "Tensor value_cache, Tensor block_table, Tensor query_start_loc, "
+      "Tensor seq_lens, float scale, int min_query_len) -> ()");
+  ops.impl("zdnn_prefill_attention", torch::kCPU, &zdnn_prefill_attention);
   ops.def(
       "host_paged_attention(Tensor(a0!) out, Tensor query, Tensor key_cache, "
       "Tensor value_cache, Tensor block_table, Tensor query_start_loc, "
