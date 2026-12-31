@@ -175,6 +175,48 @@ def test_cpu_fallback_pooling_keeps_the_host_output_contract(monkeypatch):
     assert hidden.device.type == "cpu"
 
 
+@pytest.mark.parametrize("sample_rows_on_device", [True, False])
+def test_aux_hidden_states_targets_gather_sampled_rows_on_device(
+    monkeypatch, sample_rows_on_device
+):
+    """An EAGLE3/DFlash target keeps its hidden states on Spyre for the sampled-row
+    gather instead of copying the whole body output to the host."""
+
+    class DeviceTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("spyre")
+
+    plain = torch.randn(4, HIDDEN)
+    aux = [plain.as_subclass(DeviceTensor)]
+    copies = []
+
+    def convert(t, device=None, dtype=None):
+        copies.append(device)
+        return plain
+
+    monkeypatch.setattr("spyre_inference.custom_ops.utils.convert", convert)
+    model = lambda **kwargs: (plain.as_subclass(DeviceTensor), aux)
+    wrapper = mr._SpyreModelWrapper(
+        model,
+        torch.device("spyre"),
+        logits_row_buckets=[1, 2, 4],
+        model_dtype=torch.float16,
+        sample_rows_on_device=sample_rows_on_device,
+        keep_aux_hidden_states_on_device=True,
+    )
+
+    hidden, out_aux = wrapper()
+
+    assert out_aux is aux
+    if sample_rows_on_device:
+        assert copies == []
+        assert isinstance(hidden, mr._SpyreHiddenStates)
+    else:
+        assert copies == ["cpu"]
+        assert type(hidden) is torch.Tensor
+
+
 @pytest.mark.parametrize(
     "offset,num_rows,stride",
     [(0, 1, 1), (0, 3, 1), (3, 3, 1), (4, 4, 1), (31, 33, 1), (1, 65, 1), (0, 4, 2), (3, 3, 2)],

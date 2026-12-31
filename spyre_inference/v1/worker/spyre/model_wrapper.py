@@ -240,8 +240,14 @@ class _SpyreModelWrapper:
         # Device poolers keep their outputs; only generation opts into sampled-row gathering.
         if not self._keep_outputs_on_device:
             if self._keep_aux_hidden_states_on_device:
+                # The speculators read only the aux states, so the hidden states need only the
+                # sampled rows, which the device gather selects like a non-aux model's.
                 hidden_states, aux_hidden_states = result
-                result = (convert_tensor_tree(hidden_states, device="cpu"), aux_hidden_states)
+                if hidden_states.device.type == "spyre" and self._sample_rows_on_device:
+                    hidden_states = _SpyreHiddenStates.wrap(hidden_states, self._logits_row_buckets)
+                else:
+                    hidden_states = convert_tensor_tree(hidden_states, device="cpu")
+                result = (hidden_states, aux_hidden_states)
             elif (
                 isinstance(result, torch.Tensor)
                 and result.device.type == "spyre"
