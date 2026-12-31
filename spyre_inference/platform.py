@@ -70,6 +70,13 @@ class _DraftDeviceAction(argparse.Action):
             delattr(namespace, self.dest)
 
 
+def _nnpa_only_methods(vllm_config) -> tuple[str, ...]:
+    """Speculative methods Spyre runs only with the draft on the NNPA."""
+    from spyre_inference.v1.spec_decode.config import draft_on_nnpa
+
+    return ("eagle3",) if draft_on_nnpa(vllm_config) else ()
+
+
 def _disable_torch_accelerator() -> None:
     # Spyre has no torch.accelerator device, so empty_cache()/synchronize()/
     # empty_host_cache() raise "Cannot access accelerator device when none is
@@ -336,8 +343,8 @@ class TorchSpyrePlatform(CpuPlatform):
                 dest="_spyre_draft_device",
                 default=argparse.SUPPRESS,
                 help=(
-                    "Run the standalone draft on the host with its linears on the "
-                    "NNPA. Requires --speculative-config method='draft_model'."
+                    "Run the draft on the host with its linears on the NNPA. Requires "
+                    "--speculative-config method='draft_model' or 'eagle3'."
                 ),
             )
             parser.add_argument(
@@ -899,9 +906,11 @@ class TorchSpyrePlatform(CpuPlatform):
         than at their first, silently wrong, use."""
         parallel_config = vllm_config.parallel_config
         unsupported = {
-            "speculative decoding other than DFlash/XPress, suffix and draft_model": (
+            "speculative decoding other than DFlash/XPress, suffix, draft_model and "
+            "EAGLE3 with --draft-device nnpa": (
                 vllm_config.speculative_config is not None
-                and vllm_config.speculative_config.method not in ("dflash", "suffix", "draft_model")
+                and vllm_config.speculative_config.method
+                not in ("dflash", "suffix", "draft_model", *_nnpa_only_methods(vllm_config))
             ),
             # The suffix speculator's acceptance-statistics kernel has no host implementation.
             "adaptive draft verification": bool(

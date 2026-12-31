@@ -36,6 +36,7 @@ from spyre_inference.v1.attention.backends.spyre_attn import (
 )
 from spyre_inference.v1.sample import device_greedy
 from spyre_inference.v1.spec_decode.config import (
+    draft_on_nnpa,
     validate_dflash_config,
     validate_nnpa_draft_config,
 )
@@ -62,20 +63,20 @@ class SpyreModelRunnerV2(GPUModelRunner):
         validate_nnpa_draft_config(vllm_config)
         super().__init__(vllm_config, torch.device("cpu"))
         self.spyre_device = device
+        method = getattr(vllm_config.speculative_config, "method", None)
         if isinstance(self.speculator, DFlashSpeculator):
             self.speculator = SpyreDFlashSpeculator(vllm_config, self.device, device)
-        elif (
-            self.speculator is not None
-            and (getattr(vllm_config, "additional_config", None) or {}).get("draft_device")
-            == "nnpa"
-            and vllm_config.speculative_config.method == "draft_model"
-        ):
+        elif self.speculator is not None and draft_on_nnpa(vllm_config):
             from spyre_inference.v1.worker.spyre.nnpa_draft_speculator import (
                 SpyreNnpaDraftSpeculator,
+                SpyreNnpaEagleSpeculator,
             )
 
-            self.speculator = SpyreNnpaDraftSpeculator(vllm_config, self.device)
-        elif self.speculator is not None and vllm_config.speculative_config.method == "draft_model":
+            if method == "eagle3":
+                self.speculator = SpyreNnpaEagleSpeculator(vllm_config, self.device)
+            else:
+                self.speculator = SpyreNnpaDraftSpeculator(vllm_config, self.device)
+        elif self.speculator is not None and method == "draft_model":
             self.speculator = SpyreDraftSpeculator(vllm_config, self.device, device)
         # Filled by initialize_kv_cache; warmup records the attention kernels against them.
         self.spyre_kv_caches: dict[str, Any] = {}

@@ -13,7 +13,7 @@
 # limitations under the License.
 
 """Parity cases for the spec-decode host kernels: the rejection sampler XPress
-verifies with, DFlash's and the standalone AR draft's input prep. Registered into
+verifies with, and the input prep of DFlash, the standalone AR draft and EAGLE. Registered into
 parity_cases.CASES."""
 
 import types
@@ -377,6 +377,178 @@ def standalone_ar_prepare_prefill_inputs(g):
 @case("gpu.spec_decode.standalone_ar.speculator._prepare_prefill_inputs_kernel")
 def standalone_ar_prepare_prefill_inputs_one_request(g):
     return _standalone_ar_prefill(g, 1)
+
+
+_TDAR = "gpu.spec_decode.target_dependent_ar.speculator"
+
+
+def _tdar_prefill(g, num_reqs: int):
+    tdar = _m("spec_decode.target_dependent_ar.speculator")
+    max_reqs = num_reqs + 3
+    qlens = torch.randint(1, 6, (num_reqs,), generator=g)
+    qsl = torch.cat([torch.zeros(1, dtype=torch.int64), qlens.cumsum(0)]).to(torch.int32)
+    num_tokens = int(qsl[-1])
+    starts = torch.randint(0, 50, (num_reqs,), generator=g)
+    batch = types.SimpleNamespace(
+        num_reqs=num_reqs,
+        input_ids=torch.randint(0, 900, (num_tokens,), generator=g, dtype=torch.int32),
+        positions=torch.cat([torch.arange(int(s), int(s) + int(n)) for s, n in zip(starts, qlens)]),
+        idx_mapping=_perm(g, max_reqs, num_reqs),
+        query_start_loc=qsl,
+        seq_lens=(starts + qlens).to(torch.int32),
+    )
+    # Some requests are mid-prefill (nothing sampled) and read the next prompt token.
+    num_sampled = torch.randint(0, 2, (num_reqs,), generator=g).to(torch.int32)
+    num_rejected = torch.minimum(torch.randint(0, 3, (num_reqs,), generator=g), qlens - 1)
+    num_rejected = torch.where(num_sampled > 0, num_rejected, 0).to(torch.int32)
+    last_sampled = torch.randint(0, 900, (max_reqs,), generator=g)
+    next_prefill_tokens = torch.randint(0, 900, (max_reqs,), generator=g, dtype=torch.int32)
+    state = dict(
+        last_token_indices=torch.full((max_reqs,), -7, dtype=torch.int64),
+        current_draft_step=torch.tensor(5, dtype=torch.int64),
+        input_ids=torch.full((num_tokens + 4,), -7, dtype=torch.int32),
+        positions=torch.full((num_tokens + 4,), -7, dtype=torch.int64),
+        query_start_loc=torch.full((max_reqs + 1,), -7, dtype=torch.int32),
+        seq_lens=torch.full((max_reqs,), -7, dtype=torch.int32),
+    )
+
+    def run(s):
+        buffers = types.SimpleNamespace(
+            input_ids=s["input_ids"],
+            positions=s["positions"],
+            query_start_loc=s["query_start_loc"],
+            seq_lens=s["seq_lens"],
+        )
+        tdar.prepare_prefill_inputs(
+            s["last_token_indices"],
+            s["current_draft_step"],
+            buffers,
+            batch,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            max_reqs,
+        )
+
+    return run, state
+
+
+@case(f"{_TDAR}._prepare_prefill_inputs_kernel")
+def tdar_prepare_prefill_inputs(g):
+    return _tdar_prefill(g, 5)
+
+
+@case(f"{_TDAR}._prepare_prefill_inputs_kernel")
+def tdar_prepare_prefill_inputs_one_request(g):
+    return _tdar_prefill(g, 1)
+
+
+def _tdar_decode(g, advance: bool):
+    tdar = _m("spec_decode.target_dependent_ar.speculator")
+    num_reqs, max_reqs, steps, max_model_len = 5, 9, 3, 60
+    draft_tokens = torch.randint(0, 900, (max_reqs, steps), generator=g)
+    target_seq_lens = torch.randint(1, max_model_len + 1, (num_reqs,), generator=g).to(torch.int32)
+    target_seq_lens[0] = max_model_len
+    num_rejected = torch.minimum(
+        torch.randint(0, steps + 1, (num_reqs,), generator=g), target_seq_lens - 1
+    ).to(torch.int32)
+    positions = torch.randint(0, max_model_len, (max_reqs + 4,), generator=g)
+    positions[0] = max_model_len - 1
+    state = dict(
+        input_ids=torch.full((max_reqs + 4,), -7, dtype=torch.int32),
+        positions=positions,
+        sample_src_positions=torch.randint(0, 900, (max_reqs,), generator=g),
+        query_start_loc=torch.full((max_reqs + 1,), -7, dtype=torch.int32),
+        seq_lens=torch.full((max_reqs,), -7, dtype=torch.int32),
+    )
+
+    def run(s):
+        tdar._prepare_decode_inputs_kernel[(num_reqs + 1,)](
+            draft_tokens[:num_reqs, 0],
+            draft_tokens.stride(0),
+            target_seq_lens,
+            num_rejected,
+            s["input_ids"],
+            s["positions"],
+            s["sample_src_positions"],
+            s["query_start_loc"],
+            s["seq_lens"],
+            max_model_len,
+            max_reqs,
+            BLOCK_SIZE=1024,
+            ADVANCE_DRAFT_POSITIONS=advance,
+        )
+
+    return run, state
+
+
+@case(f"{_TDAR}._prepare_decode_inputs_kernel")
+def tdar_prepare_decode_inputs(g):
+    return _tdar_decode(g, advance=True)
+
+
+@case(f"{_TDAR}._prepare_decode_inputs_kernel")
+def tdar_prepare_decode_inputs_fixed_positions(g):
+    return _tdar_decode(g, advance=False)
+
+
+def _tdar_update(g, step: int, advance: bool = True):
+    tdar = _m("spec_decode.target_dependent_ar.speculator")
+    num_reqs, max_reqs, steps, hidden, max_model_len = 4, 7, 3, 96, 50
+    # The model output is a strided view, as a row gather of the last hidden states is.
+    rows = torch.randn(num_reqs * 2, hidden + 8, generator=g).to(torch.float16)
+    hidden_states = rows[::2, :hidden]
+    positions = torch.randint(0, max_model_len, (max_reqs,), generator=g)
+    positions[1] = max_model_len - 1
+    seq_lens = torch.randint(1, max_model_len + 1, (max_reqs,), generator=g).to(torch.int32)
+    seq_lens[1] = max_model_len
+    state = dict(
+        output_draft_tokens=torch.full((max_reqs, steps), -7, dtype=torch.int64),
+        next_input_hidden_states=torch.zeros(max_reqs + 2, hidden, dtype=torch.float16),
+        input_ids=torch.full((max_reqs,), -7, dtype=torch.int32),
+        positions=positions,
+        sample_src_positions=torch.randint(0, 900, (max_reqs,), generator=g),
+        seq_lens=seq_lens,
+    )
+    draft_tokens = torch.randint(0, 900, (num_reqs,), generator=g)
+    current_step = torch.tensor(step, dtype=torch.int64)
+    max_len = torch.tensor(max_model_len, dtype=torch.int32)
+
+    def run(s):
+        buffers = types.SimpleNamespace(
+            input_ids=s["input_ids"], positions=s["positions"], seq_lens=s["seq_lens"]
+        )
+        tdar.update_draft_inputs(
+            draft_tokens,
+            current_step,
+            hidden_states,
+            s["output_draft_tokens"],
+            s["next_input_hidden_states"],
+            buffers,
+            s["sample_src_positions"],
+            num_reqs,
+            max_len,
+            steps,
+            advance_draft_positions=advance,
+        )
+
+    return run, state
+
+
+@case(f"{_TDAR}._update_draft_inputs_kernel")
+def tdar_update_draft_inputs(g):
+    return _tdar_update(g, step=1)
+
+
+@case(f"{_TDAR}._update_draft_inputs_kernel")
+def tdar_update_draft_inputs_final_step(g):
+    return _tdar_update(g, step=2)
+
+
+@case(f"{_TDAR}._update_draft_inputs_kernel")
+def tdar_update_draft_inputs_fixed_positions(g):
+    return _tdar_update(g, step=0, advance=False)
 
 
 _SUF = "gpu.spec_decode.suffix.speculator"
