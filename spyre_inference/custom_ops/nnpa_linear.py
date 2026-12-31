@@ -85,6 +85,27 @@ def host_rope(
     )
 
 
+def host_rms_norm_available() -> bool:
+    """True when ``_C_ZDNN`` provides the host RMSNorm kernel."""
+    _ensure_extension()
+    ops = getattr(torch.ops, "_spyre_zdnn", None)
+    return ops is not None and hasattr(ops, "host_rms_norm")
+
+
+def host_rms_norm(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    residual: torch.Tensor | None,
+    weight: torch.Tensor,
+    eps: float,
+) -> None:
+    """``out = rms_norm(x [+ residual]) * weight`` over ``[rows, hidden]``, with
+    vLLM's rounding; with ``residual``, it becomes ``x + residual`` in place."""
+    torch.ops._spyre_zdnn.host_rms_norm(  # ty: ignore[invalid-argument-type]
+        out, x, residual, weight, float(eps)
+    )
+
+
 def host_scaled_add(residual: torch.Tensor, x: torch.Tensor, scale: float) -> torch.Tensor:
     """``residual + x * scale`` in one pass."""
     return torch.ops._spyre_zdnn.host_scaled_add(  # ty: ignore[invalid-argument-type]

@@ -55,6 +55,9 @@ void host_paged_attention(at::Tensor& out, const at::Tensor& query,
 void host_rope(const at::Tensor& positions, at::Tensor& query,
                const std::optional<at::Tensor>& key, int64_t head_size,
                const at::Tensor& cos_sin_cache, bool is_neox);
+void host_rms_norm(at::Tensor& out, const at::Tensor& x,
+                   const std::optional<at::Tensor>& residual,
+                   const at::Tensor& weight, double eps);
 at::Tensor host_scaled_add(const at::Tensor& residual, const at::Tensor& x,
                            double scale);
 
@@ -105,6 +108,10 @@ TORCH_LIBRARY(_spyre_zdnn, ops) {
   ops.impl("host_rope", torch::kCPU, &host_rope);
   ops.def("host_scaled_add(Tensor residual, Tensor x, float scale) -> Tensor");
   ops.impl("host_scaled_add", torch::kCPU, &host_scaled_add);
+  ops.def(
+      "host_rms_norm(Tensor(a0!) out, Tensor x, Tensor(a1!)? residual, "
+      "Tensor weight, float eps) -> ()");
+  ops.impl("host_rms_norm", torch::kCPU, &host_rms_norm);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

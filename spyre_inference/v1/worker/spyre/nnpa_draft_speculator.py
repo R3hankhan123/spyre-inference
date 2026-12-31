@@ -36,12 +36,15 @@ import torch.nn as nn
 from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
+from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention.attention import Attention
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.models.granite import GraniteDecoderLayer
+from vllm.model_executor.models.llama import LlamaDecoderLayer
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
@@ -50,6 +53,8 @@ from vllm.v1.worker.gpu.spec_decode.standalone_ar import speculator as standalon
 from spyre_inference.custom_ops.nnpa_linear import (
     NnpaLinearMethod,
     host_elementwise_available,
+    host_rms_norm,
+    host_rms_norm_available,
     host_rope,
     host_scaled_add,
 )
@@ -210,6 +215,53 @@ def _fold_granite_norms(model: nn.Module) -> None:
         mlp.act_fn = nn.Identity()
 
 
+class _ResidualAdd(nn.Module):
+    """A Llama layer's fused add + RMSNorm whose norm was folded into the next
+    projection: only ``x + residual`` is left, and it is both outputs."""
+
+    def forward(self, x: torch.Tensor, residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        added = host_scaled_add(residual, x, 1.0) if host_elementwise_available() else x + residual
+        return added, added
+
+
+def _fold_llama_mlp_norms(model: nn.Module) -> None:
+    """Fold each Llama layer's post-attention RMSNorm and SiluAndMul into its gated
+    ``gate_up_proj``, as ``_fold_granite_norms`` does for Granite.
+
+    A Llama layer (and the EAGLE-3 head's, which subclasses it) calls
+    ``post_attention_layernorm(x, residual)``: the add stays, as
+    :class:`_ResidualAdd`, and the projection normalises its input itself.
+    """
+    for module in list(model.modules()):
+        if not isinstance(module, LlamaDecoderLayer):
+            continue
+        post = getattr(module, "post_attention_layernorm", None)
+        mlp = getattr(module, "mlp", None)
+        gu = getattr(mlp, "gate_up_proj", None)
+        if not isinstance(post, RMSNorm) or gu is None or not isinstance(mlp.act_fn, SiluAndMul):
+            continue
+        if getattr(gu, "bias", None) is not None or post.variance_size_override is not None:
+            continue
+        gu.nnpa_fold_scale = post.weight.detach().clone()
+        gu.nnpa_fold_eps = float(post.variance_epsilon)
+        gu.nnpa_gated = True
+        module.post_attention_layernorm = _ResidualAdd()
+        mlp.act_fn = nn.Identity()
+
+
+def _host_rms_norm_forward(self, x, residual=None):
+    """RMSNorm.forward_native in one host kernel; a given residual is not modified."""
+    shape = x.shape
+    rows = x.reshape(-1, shape[-1])
+    out = torch.empty(rows.shape, dtype=x.dtype)
+    if residual is None:
+        host_rms_norm(out, rows, None, self.weight.data, self.variance_epsilon)
+        return out.view(shape)
+    added = residual.reshape(-1, shape[-1]).clone()
+    host_rms_norm(out, rows, added, self.weight.data, self.variance_epsilon)
+    return out.view(shape), added.view(shape)
+
+
 def _host_rope_forward(self, positions, query, key=None):
     """RotaryEmbedding.forward_native, rotating in place with one host kernel."""
     cache = self._match_cos_sin_cache_dtype(query)
@@ -248,6 +300,19 @@ def _host_elementwise(model: nn.Module) -> None:
             module._forward_method = types.MethodType(_host_rope_forward, module)
         elif cls is GraniteDecoderLayer:
             module.forward = types.MethodType(_granite_layer_forward, module)
+    if not host_rms_norm_available():
+        return
+    for module in model.modules():
+        # Plain weighted fp16/fp32 RMSNorms, e.g. the EAGLE-3 head's input,
+        # hidden and final norms; any other dtype keeps the eager path.
+        if (
+            type(module) is RMSNorm
+            and module.has_weight
+            and module.variance_size_override is None
+            and module.weight.dtype in (torch.float16, torch.float32)
+            and module.weight.shape[-1] % 8 == 0
+        ):
+            module._forward_method = types.MethodType(_host_rms_norm_forward, module)
 
 
 def hostify_draft(
@@ -272,6 +337,7 @@ def hostify_draft(
     model.eval()
     if fold_norms:
         _fold_granite_norms(model)
+    _fold_llama_mlp_norms(model)
 
     for module in list(model.modules()):
         if isinstance(module, (LinearBase, ParallelLMHead)):

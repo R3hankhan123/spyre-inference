@@ -18,6 +18,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.nn as nn
+from vllm.ir.ops.layernorm import fused_add_rms_norm
+from vllm.model_executor.layers.activation import SiluAndMul
+from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.models.llama import LlamaDecoderLayer
 from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 
@@ -137,3 +142,63 @@ def test_eagle3_on_the_nnpa_needs_auxiliary_hidden_states() -> None:
 def test_other_methods_are_refused_on_the_nnpa() -> None:
     with pytest.raises(ValueError, match="supports only method in"):
         validate_nnpa_draft_config(_config("eagle"))
+
+
+def _llama_layer(gate_up_bias: torch.Tensor | None) -> LlamaDecoderLayer:
+    # Only the attributes the fold reads; a real layer needs a model config.
+    layer = LlamaDecoderLayer.__new__(LlamaDecoderLayer)
+    nn.Module.__init__(layer)
+    layer.post_attention_layernorm = RMSNorm(64, eps=1e-6)
+    layer.post_attention_layernorm.weight.data.uniform_(0.5, 1.5)
+    layer.mlp = nn.Module()
+    layer.mlp.gate_up_proj = nn.Module()
+    layer.mlp.gate_up_proj.bias = gate_up_bias
+    layer.mlp.act_fn = SiluAndMul()
+    return layer
+
+
+def test_llama_post_attention_norm_and_silu_fold_into_the_gated_projection(
+    default_vllm_config,
+) -> None:
+    layer = _llama_layer(None)
+    biased = _llama_layer(torch.zeros(256))
+    weight = layer.post_attention_layernorm.weight.detach().clone()
+    model = nn.ModuleList([layer, biased])
+
+    nds._fold_llama_mlp_norms(model)
+
+    gate_up = layer.mlp.gate_up_proj
+    assert torch.equal(gate_up.nnpa_fold_scale, weight)
+    assert gate_up.nnpa_fold_eps == 1e-6 and gate_up.nnpa_gated
+    assert isinstance(layer.mlp.act_fn, nn.Identity)
+    # The layer still calls post_attention_layernorm(x, residual): only the add is left.
+    x, residual = torch.randn(3, 64).half(), torch.randn(3, 64).half()
+    hidden, new_residual = layer.post_attention_layernorm(x, residual)
+    torch.testing.assert_close(hidden, x + residual)
+    assert hidden is new_residual
+    # A biased projection cannot take the fold and keeps its norm.
+    assert isinstance(biased.post_attention_layernorm, RMSNorm)
+    assert not hasattr(biased.mlp.gate_up_proj, "nnpa_gated")
+
+
+def test_host_rms_norm_forward_keeps_the_callers_residual(default_vllm_config, monkeypatch):
+    # A reference stands in for the kernel (it updates residual in place, as the
+    # kernel does); the forward must hand it a copy, since the EAGLE-3 head's
+    # residual is the speculator's hidden-state input.
+    def reference(out, x, residual, weight, eps):
+        normed, added = fused_add_rms_norm(x, residual.clone(), weight, eps)
+        out.copy_(normed)
+        residual.copy_(added)
+
+    monkeypatch.setattr(nds, "host_rms_norm", reference)
+    norm = RMSNorm(64, eps=1e-5)
+    norm.weight.data = (torch.rand(64) + 0.5).half()
+    x, residual = torch.randn(2, 3, 64).half(), torch.randn(2, 3, 64).half()
+    before = residual.clone()
+
+    out, added = nds._host_rms_norm_forward(norm, x, residual)
+
+    expected, expected_added = fused_add_rms_norm(x, residual.clone(), norm.weight.data, 1e-5)
+    assert torch.equal(residual, before)
+    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(added, expected_added)

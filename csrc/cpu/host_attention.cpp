@@ -634,3 +634,150 @@ at::Tensor host_scaled_add(const at::Tensor& residual, const at::Tensor& x,
   });
   return out;
 }
+
+// RMSNorm over the last dimension with vLLM's rounding: with a residual, the
+// sum is taken in fp32 and stored back to residual in the model dtype, and the
+// row is normalised from the fp32 sum; the normalised row is rounded to the
+// model dtype before the weight multiply. s390x has no fp16 arithmetic, so the
+// eager version converts every intermediate; this converts each row once, and
+// every pass is 8 lanes wide, conversions included.
+namespace {
+
+// fp32 to IEEE half bits (in the low 16 of each lane), round to nearest even:
+// normal halves rebias the exponent and round the 13 dropped bits; subnormal
+// ones let the FPU round by adding 0.5; overflow saturates to Inf, NaN stays
+// a quiet NaN.
+FORCE_INLINE __vector unsigned int float_to_half_bits(__vector float f) {
+  const __vector unsigned int u = (__vector unsigned int)f;
+  const __vector unsigned int sign = (u >> 16) & vec_splats(0x8000u);
+  const __vector unsigned int a = u & vec_splats(0x7FFFFFFFu);
+  const __vector unsigned int norm =
+      (a + vec_splats(0xC8000FFFu) + ((a >> 13) & vec_splats(1u))) >> 13;
+  const __vector unsigned int sub =
+      (__vector unsigned int)((__vector float)a + vec_splats(0.5f)) -
+      vec_splats(0x3F000000u);
+  const __vector unsigned int big =
+      vec_sel(vec_splats(0x7C00u), vec_splats(0x7E00u),
+              vec_cmpgt(a, vec_splats(0x7F800000u)));
+  __vector unsigned int h =
+      vec_sel(norm, sub, vec_cmplt(a, vec_splats(0x38800000u)));
+  h = vec_sel(h, big, vec_cmpge(a, vec_splats(0x47800000u)));
+  return h | sign;
+}
+
+template <typename T>
+struct Lanes;
+
+template <>
+struct Lanes<float> {
+  FORCE_INLINE static __vector float round(__vector float v) { return v; }
+  FORCE_INLINE static void store8(float* dst, __vector float lo,
+                                  __vector float hi) {
+    vec_xst(lo, 0, dst);
+    vec_xst(hi, 0, dst + 4);
+  }
+};
+
+template <>
+struct Lanes<c10::Half> {
+  FORCE_INLINE static __vector float round(__vector float v) {
+    return half_bits_to_float(float_to_half_bits(v));
+  }
+  FORCE_INLINE static void store8(c10::Half* dst, __vector float lo,
+                                  __vector float hi) {
+    vec_xst(vec_pack(float_to_half_bits(lo), float_to_half_bits(hi)), 0,
+            reinterpret_cast<unsigned short*>(dst));
+  }
+};
+
+template <typename T>
+void rms_norm_rows(T* out, int64_t out_stride, const T* x, int64_t x_stride,
+                   T* res, int64_t res_stride, const T* weight, int64_t rows,
+                   int64_t H, float eps) {
+  at::parallel_for(0, rows, 1, [&](int64_t begin, int64_t end) {
+    std::vector<float> row(H), add(H), w(H);
+    load_row<T>(weight, w.data(), H);
+    for (int64_t r = begin; r < end; ++r) {
+      float* v = row.data();
+      load_row<T>(x + r * x_stride, v, H);
+      if (res != nullptr) {
+        T* rr = res + r * res_stride;
+        load_row<T>(rr, add.data(), H);
+        for (int64_t i = 0; i < H; i += 8) {
+          const __vector float lo = vec_xl(0, v + i) + vec_xl(0, add.data() + i);
+          const __vector float hi =
+              vec_xl(0, v + i + 4) + vec_xl(0, add.data() + i + 4);
+          vec_xst(lo, 0, v + i);
+          vec_xst(hi, 0, v + i + 4);
+          Lanes<T>::store8(rr + i, lo, hi);
+        }
+      }
+      __vector float acc0 = vec_splats(0.0f);
+      __vector float acc1 = vec_splats(0.0f);
+      for (int64_t i = 0; i < H; i += 8) {
+        const __vector float lo = vec_xl(0, v + i);
+        const __vector float hi = vec_xl(0, v + i + 4);
+        acc0 = acc0 + lo * lo;
+        acc1 = acc1 + hi * hi;
+      }
+      float lanes[4];
+      vec_xst(acc0 + acc1, 0, lanes);
+      const float sq = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+      const __vector float inv =
+          vec_splats(1.0f / std::sqrt(sq / static_cast<float>(H) + eps));
+      T* o = out + r * out_stride;
+      for (int64_t i = 0; i < H; i += 8) {
+        const __vector float lo =
+            Lanes<T>::round(vec_xl(0, v + i) * inv) * vec_xl(0, w.data() + i);
+        const __vector float hi = Lanes<T>::round(vec_xl(0, v + i + 4) * inv) *
+                                  vec_xl(0, w.data() + i + 4);
+        Lanes<T>::store8(o + i, lo, hi);
+      }
+    }
+  });
+}
+
+}  // namespace
+
+// out = rms_norm(x [+ residual]) * weight over rows of H. With a residual,
+// residual becomes x + residual first. out may be a strided view (e.g. one
+// half of a concatenation); every tensor needs a unit last stride.
+void host_rms_norm(at::Tensor& out, const at::Tensor& x,
+                   const std::optional<at::Tensor>& residual,
+                   const at::Tensor& weight, double eps) {
+  TORCH_CHECK(x.dim() == 2 && out.dim() == 2 && out.sizes() == x.sizes(),
+              "host rms norm: x and out must be [rows, hidden]");
+  const int64_t rows = x.size(0);
+  const int64_t H = x.size(1);
+  TORCH_CHECK(H % 8 == 0, "host rms norm: hidden size must be a multiple of 8");
+  TORCH_CHECK(weight.dim() == 1 && weight.size(0) == H && weight.is_contiguous(),
+              "host rms norm: weight must be a contiguous [hidden] tensor");
+  TORCH_CHECK(x.stride(1) == 1 && out.stride(1) == 1,
+              "host rms norm: unit last stride expected");
+  const auto dtype = x.scalar_type();
+  TORCH_CHECK(out.scalar_type() == dtype && weight.scalar_type() == dtype,
+              "host rms norm: dtypes must match");
+  int64_t res_stride = 0;
+  if (residual.has_value()) {
+    TORCH_CHECK(residual->sizes() == x.sizes() &&
+                    residual->scalar_type() == dtype &&
+                    residual->stride(1) == 1,
+                "host rms norm: residual must match x");
+    res_stride = residual->stride(0);
+  }
+  const float e = static_cast<float>(eps);
+  switch (dtype) {
+#define HOST_RMS_CASE(kind, T)                                                \
+  case kind:                                                                   \
+    rms_norm_rows<T>(out.data_ptr<T>(), out.stride(0), x.data_ptr<T>(),        \
+                     x.stride(0),                                              \
+                     residual.has_value() ? residual->data_ptr<T>() : nullptr, \
+                     res_stride, weight.data_ptr<T>(), rows, H, e);            \
+    break;
+    HOST_RMS_CASE(at::kHalf, c10::Half)
+    HOST_RMS_CASE(at::kFloat, float)
+#undef HOST_RMS_CASE
+    default:
+      TORCH_CHECK(false, "host rms norm: unsupported dtype ", dtype);
+  }
+}

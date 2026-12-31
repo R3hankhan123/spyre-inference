@@ -14,10 +14,13 @@
 
 import pytest
 import torch
+from vllm.ir.ops.layernorm import fused_add_rms_norm, rms_norm
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 
 from spyre_inference.custom_ops.nnpa_linear import (
     host_elementwise_available,
+    host_rms_norm,
+    host_rms_norm_available,
     host_rope,
     host_scaled_add,
 )
@@ -57,3 +60,30 @@ def test_host_scaled_add():
     x = torch.randn(5, 2560).half()
     expected = (residual.float() + x.float() * 0.22).half()
     torch.testing.assert_close(host_scaled_add(residual, x, 0.22), expected, atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.skipif(not host_rms_norm_available(), reason="host RMSNorm kernel is unavailable")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
+@pytest.mark.parametrize("with_residual", [False, True])
+@pytest.mark.parametrize("rows", [1, 37])
+def test_host_rms_norm_matches_vllm(dtype, with_residual, rows):
+    # out is one half of a concatenation, as the EAGLE-3 head's first layer
+    # builds its qkv input; the residual is updated in place.
+    torch.manual_seed(0)
+    hidden, eps = 4096, 1e-5
+    x = torch.randn(rows, hidden, dtype=dtype) * 3
+    weight = (torch.rand(hidden) + 0.5).to(dtype)
+    residual = torch.randn(rows, hidden, dtype=dtype) if with_residual else None
+    cat = torch.full((rows, 2 * hidden), 7.0, dtype=dtype)
+    out = cat[:, hidden:]
+    updated = residual.clone() if residual is not None else None
+
+    host_rms_norm(out, x, updated, weight, eps)
+
+    if residual is None:
+        expected = rms_norm(x, weight, eps)
+    else:
+        expected, expected_residual = fused_add_rms_norm(x, residual.clone(), weight, eps)
+        torch.testing.assert_close(updated, expected_residual, atol=0, rtol=0)
+    torch.testing.assert_close(out, expected, atol=1e-2, rtol=2e-3)
+    assert (cat[:, :hidden] == 7.0).all()
