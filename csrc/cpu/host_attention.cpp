@@ -720,9 +720,10 @@ void rms_norm_rows(T* out, int64_t out_stride, const T* x, int64_t x_stride,
         acc0 = acc0 + lo * lo;
         acc1 = acc1 + hi * hi;
       }
-      float lanes[4];
-      vec_xst(acc0 + acc1, 0, lanes);
-      const float sq = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+      __vector float acc = vec_add(acc0, acc1);
+      acc = vec_add(acc, vec_sld(acc, acc, 8));
+      acc = vec_add(acc, vec_sld(acc, acc, 4));
+      const float sq = vec_extract(acc, 0);
       const __vector float inv =
           vec_splats(1.0f / std::sqrt(sq / static_cast<float>(H) + eps));
       T* o = out + r * out_stride;
