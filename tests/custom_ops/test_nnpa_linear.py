@@ -17,13 +17,10 @@ import torch
 import torch.nn.functional as F
 
 from spyre_inference.custom_ops.nnpa_linear import (
-    int8_linear_available,
-    int8_linear_forward,
     nnpa_linear_available,
     nnpa_linear_forward,
     nnpa_linear_forward_gated,
     nnpa_linear_forward_normed,
-    pack_int8_weight,
     pack_nnpa_weight,
 )
 
@@ -151,65 +148,3 @@ def test_zdnn_gemv_strided_rows():
     torch.ops._spyre_zdnn.zdnn_weight_packed_linear(out, x, pack_nnpa_weight(weight), n)
     expected = F.linear(x.float(), weight.float())
     torch.testing.assert_close(out.float(), expected, atol=3e-2, rtol=3e-2)
-
-
-def _rel_err(actual, expected):
-    return ((actual.float() - expected).norm() / expected.norm()).item()
-
-
-@pytest.mark.skipif(not int8_linear_available(), reason="NNPA has no int8 matmul")
-@pytest.mark.parametrize("threads", [1, 7])
-@pytest.mark.parametrize("m", [1, 5, 70])
-def test_int8_linear_matches_fp(threads, m):
-    # Int8 weights (per output channel), a per-call int8 activation and the
-    # outlier channels on the host keep the result within a few percent of the
-    # fp product, on every path. N = 1000 and H = 576 leave a partial last
-    # 256-column chunk.
-    torch.manual_seed(0)
-    K, N, H, eps = 2560, 1000, 576, 1e-5
-    x = torch.randn(m, 2 * K, dtype=torch.float16)[:, :K]
-    # A few channels far larger than the rest, as LLM hidden states have; one
-    # int8 scale for the whole call would flatten every other channel.
-    x[:, [7, 300, 2001]] *= 60
-    norm = torch.rand(K, dtype=torch.float16) + 0.5
-    weight = torch.randn(N, K, dtype=torch.float16) * 0.02
-    gate_up = torch.randn(2 * H, K, dtype=torch.float16) * 0.02
-
-    previous = torch.get_num_threads()
-    torch.set_num_threads(threads)
-    try:
-        plain = int8_linear_forward(x, *pack_int8_weight(weight), N)
-        normed = int8_linear_forward(x, *pack_int8_weight(weight, norm), N, eps)
-        gated = int8_linear_forward(
-            x, *pack_int8_weight(gate_up, norm, gated=True), 2 * H, eps, True
-        )
-    finally:
-        torch.set_num_threads(previous)
-
-    assert _rel_err(plain, x.float() @ weight.float().t()) < 0.04
-    assert _rel_err(normed, _normed_ref(x, weight, norm, eps)) < 0.04
-    pre = _normed_ref(x, gate_up, norm, eps)
-    assert _rel_err(gated, F.silu(pre[:, :H]) * pre[:, H:]) < 0.06
-
-
-@pytest.mark.skipif(not int8_linear_available(), reason="NNPA has no int8 matmul")
-def test_int8_linear_non_finite_rows():
-    # vLLM's warmup reads unwritten KV pages, so a row can carry NaN or Inf:
-    # that row's outputs are NaN, as any GEMM's, and the other rows are exact.
-    torch.manual_seed(0)
-    K, N, H, eps = 2560, 1000, 576, 1e-5
-    x = torch.randn(5, K, dtype=torch.float16)
-    x[1, 9] = float("nan")
-    x[3, :] = float("inf")
-    norm = torch.rand(K, dtype=torch.float16) + 0.5
-    weight = torch.randn(N, K, dtype=torch.float16) * 0.02
-    gate_up = torch.randn(2 * H, K, dtype=torch.float16) * 0.02
-    good = [0, 2, 4]
-
-    plain = int8_linear_forward(x, *pack_int8_weight(weight), N)
-    gated = int8_linear_forward(x, *pack_int8_weight(gate_up, norm, gated=True), 2 * H, eps, True)
-
-    assert plain[[1, 3]].isnan().all() and gated[[1, 3]].isnan().all()
-    assert _rel_err(plain[good], x[good].float() @ weight.float().t()) < 0.04
-    pre = _normed_ref(x[good], gate_up, norm, eps)
-    assert _rel_err(gated[good], F.silu(pre[:, :H]) * pre[:, H:]) < 0.06

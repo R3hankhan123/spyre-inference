@@ -18,9 +18,7 @@ The draft model loaded by the NNPA speculator stays on the host: its weights, KV
 cache, normalization and RoPE never enter a Spyre or NNPA tensor. The linear
 projections call zDNN, which packs each ``[out, in]`` weight once and then runs
 ``x [tokens, in] @ Wᵀ``. The zDNN kernel keeps the weight packed and runs every
-row count, including the short decode batches, on the NNPA. On an NNPA with the
-int8 data type (z17) the bias-free projections store int8 weights, half the
-bytes a memory-bound decode linear streams. With
+row count, including the short decode batches, on the NNPA. With
 ``draft_attention='nnpa'`` the host attention backend also calls
 :func:`nnpa_attention`.
 """
@@ -126,49 +124,6 @@ def nnpa_attention(
     ``[S, W, D]`` and ``mask`` ``[S, W]`` an additive bias; all fp32.
     """
     return torch.ops._spyre_zdnn.zdnn_attention(q, kt, v, mask)
-
-
-def int8_linear_available() -> bool:
-    """True when the NNPA runs zDNN's quantized int8 matmul (z17)."""
-    if not nnpa_linear_available():
-        return False
-    ops = torch.ops._spyre_zdnn
-    return hasattr(ops, "zdnn_int8_is_available") and bool(ops.zdnn_int8_is_available())
-
-
-def pack_int8_weight(
-    weight: torch.Tensor,
-    fold: torch.Tensor | None = None,
-    gated: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Pack ``[out, in]`` as int8 with one scale per output channel.
-
-    ``fold`` is an ``[in]`` RMSNorm weight folded into the weight, as for
-    :func:`pack_nnpa_weight`. Returns the NNPA tensors, the fp32 scales and the
-    ``[in, out]`` int8 host copy the outlier channels are computed from.
-    """
-    fold = None if fold is None else fold.detach().contiguous()
-    return torch.ops._spyre_zdnn.zdnn_int8_convert_weight(weight.detach().contiguous(), fold, gated)
-
-
-def int8_linear_forward(
-    x: torch.Tensor,
-    packed: torch.Tensor,
-    scale: torch.Tensor,
-    host_q: torch.Tensor,
-    out_features: int,
-    eps: float | None = None,
-    gated: bool = False,
-) -> torch.Tensor:
-    """``x @ Wᵀ`` through the int8 NNPA matmul; ``eps`` applies a folded RMSNorm."""
-    shape = x.shape[:-1]
-    flat = x.reshape(-1, x.shape[-1]).contiguous()
-    width = out_features // 2 if gated else out_features
-    out = torch.empty((flat.shape[0], width), dtype=x.dtype, device=x.device)
-    torch.ops._spyre_zdnn.zdnn_int8_linear(
-        out, flat, packed, scale, host_q, out_features, -1.0 if eps is None else float(eps), gated
-    )
-    return out.view(*shape, width)
 
 
 def pack_nnpa_weight(
@@ -281,17 +236,11 @@ class NnpaLinearMethod(UnquantizedLinearMethod):
             fold_scale = fold_scale.detach().to(compute_dtype).contiguous()
         elif gated:
             raise RuntimeError("zDNN gated projection needs a folded RMSNorm")
-        for attr in ("nnpa_packed_weight", "nnpa_int8_scale", "nnpa_int8_host"):
-            if hasattr(layer, attr):
-                delattr(layer, attr)
-        # The LM head keeps DLFLOAT16 in fp32: its logits need the range.
-        layer.nnpa_int8 = not is_lm_head and bias is None and int8_linear_available()
-        if layer.nnpa_int8:
-            packed, int8_scale, int8_host = pack_int8_weight(weight, fold_scale, gated)
-            layer.register_buffer("nnpa_int8_scale", int8_scale, persistent=False)
-            layer.register_buffer("nnpa_int8_host", int8_host, persistent=False)
-        else:
-            packed = pack_nnpa_weight(weight, bias, fold_scale)
+        if hasattr(layer, "nnpa_packed_weight"):
+            delattr(layer, "nnpa_packed_weight")
+        # DLFLOAT16, not zDNN's on-the-fly int8 matmul: on z17 the int8 path streamed the
+        # weights over an order of magnitude slower per byte at the draft's decode shapes.
+        packed = pack_nnpa_weight(weight, bias, fold_scale)
         layer.register_buffer("nnpa_packed_weight", packed, persistent=False)
         layer.nnpa_out_features = weight.shape[0]
         layer.nnpa_compute_dtype = compute_dtype
@@ -321,16 +270,6 @@ class NnpaLinearMethod(UnquantizedLinearMethod):
         if x.dtype != compute_dtype:
             x = x.to(compute_dtype)
         norm_eps = getattr(layer, "nnpa_norm_eps", None)
-        if getattr(layer, "nnpa_int8", False):
-            return int8_linear_forward(
-                x,
-                packed,
-                cast(torch.Tensor, layer.nnpa_int8_scale),
-                cast(torch.Tensor, layer.nnpa_int8_host),
-                out_features,
-                norm_eps,
-                bool(getattr(layer, "nnpa_gated", False)),
-            )
         if getattr(layer, "nnpa_gated", False):
             return nnpa_linear_forward_gated(x, packed, out_features, norm_eps)
         if norm_eps is not None:
