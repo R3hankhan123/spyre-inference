@@ -308,6 +308,57 @@ def test_host_kernel_splits_long_contexts_along_keys(threads, sliding_window):
 
 
 @pytest.mark.skipif(not host_attention_available(), reason="host attention kernel is unavailable")
+@pytest.mark.parametrize("threads", [1, 8])
+@pytest.mark.parametrize("sliding_window", [0, 50])
+def test_host_kernel_splits_prompt_chunks_along_queries(threads, sliding_window):
+    # Prompt chunks longer than one query work item (16 tokens), one ending
+    # mid-item, next to decode rows; 5 query heads per KV head leave a partial
+    # row group, and a chunk that starts its sequence has no context at all.
+    torch.manual_seed(0)
+    num_heads, num_kv_heads, head_size, block_size = 40, 8, 64, 16
+    query_lens = [40, 1, 33, 4]
+    seq_lens = [300, 90, 33, 120]
+    qsl = [0]
+    for n in query_lens:
+        qsl.append(qsl[-1] + n)
+    pages = [(n + block_size - 1) // block_size for n in seq_lens]
+    key_cache = torch.randn(sum(pages), block_size, num_kv_heads, head_size).half()
+    value_cache = torch.randn(sum(pages), block_size, num_kv_heads, head_size).half()
+    order = torch.randperm(sum(pages), dtype=torch.int32)
+    block_table = torch.zeros(len(seq_lens), max(pages), dtype=torch.int32)
+    used = 0
+    for req, n in enumerate(pages):
+        block_table[req, :n] = order[used : used + n]
+        used += n
+    query = torch.randn(qsl[-1], num_heads, head_size).half()
+    output = torch.full_like(query, 7.0)
+    scale = head_size**-0.5
+
+    previous = torch.get_num_threads()
+    torch.set_num_threads(threads)
+    try:
+        host_paged_attention(
+            output,
+            query,
+            key_cache,
+            value_cache,
+            block_table,
+            torch.tensor(qsl, dtype=torch.int32),
+            torch.tensor(seq_lens, dtype=torch.int32),
+            scale,
+            sliding_window,
+            max(query_lens),
+        )
+    finally:
+        torch.set_num_threads(previous)
+
+    expected = _paged_reference(
+        query, key_cache, value_cache, block_table, qsl, seq_lens, scale, sliding_window
+    )
+    torch.testing.assert_close(output.float(), expected, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(not host_attention_available(), reason="host attention kernel is unavailable")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("sliding_window", [0, 7])
 def test_host_kernel_paged_spans_match_reference(dtype, sliding_window):

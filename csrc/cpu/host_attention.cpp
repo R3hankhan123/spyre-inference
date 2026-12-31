@@ -19,6 +19,10 @@
 // online softmax. A work item is one (request, KV head, key range): long
 // contexts are split along the keys so a few long requests still spread over
 // every thread, and the split partial softmax states are merged afterwards.
+// A prompt chunk is split along its query tokens instead. The query heads
+// sharing a KV head are scored together so each K and V load serves them all,
+// and spans of many rows transpose each key block so the scores need no
+// per-key reductions.
 // The Python path it
 // replaces gathered a padded fp32 copy of every request's keys per layer and
 // ran SDPA on it, so its cost was the copies and the per-request op launches.
@@ -40,21 +44,25 @@
 namespace {
 
 constexpr int64_t kKeyBlock = 16;
+// Query rows (heads of one token sharing a KV head) scored together, so each
+// K and V vector loaded serves all of them.
+constexpr int64_t kRowBlock = 4;
+// A span with at least this many query rows transposes each key block once,
+// so its scores come out as whole vectors instead of one reduction per key.
+constexpr int64_t kTransposeRows = 16;
 
 // IEEE half bits (zero-extended to 32) to float, including zeros, subnormals,
-// infinities and NaNs.
+// infinities and NaNs: the exponent and mantissa shifted into place are a
+// float 2^112 too small (exact for subnormals too), and exponent 31 maps to
+// the float Inf/NaN exponent.
 FORCE_INLINE __vector float half_bits_to_float(__vector unsigned int x) {
-  const __vector unsigned int sign = (x & vec_splats(0x8000u)) << 16;
-  const __vector unsigned int e = (x >> 10) & vec_splats(0x1Fu);
-  const __vector unsigned int m = x & vec_splats(0x3FFu);
-  const __vector unsigned int normal = ((e + vec_splats(112u)) << 23) | (m << 13);
-  const __vector unsigned int inf_nan = vec_splats(0xFFu << 23) | (m << 13);
-  __vector unsigned int bits =
-      vec_sel(normal, inf_nan, vec_cmpeq(e, vec_splats(0x1Fu)));
-  // A zero exponent encodes m * 2^-24.
-  const __vector float sub = vec_float(m) * vec_splats(5.9604644775390625e-8f);
-  bits = vec_sel(bits, (__vector unsigned int)sub, vec_cmpeq(e, vec_splats(0u)));
-  return (__vector float)(bits | sign);
+  const __vector unsigned int em = (x & vec_splats(0x7FFFu)) << 13;
+  const __vector float scaled = (__vector float)em * vec_splats(0x1p112f);
+  const __vector unsigned int inf_nan = em | vec_splats(0x7F800000u);
+  const __vector unsigned int bits = vec_sel(
+      (__vector unsigned int)scaled, inf_nan,
+      vec_cmpeq(x & vec_splats(0x7C00u), vec_splats(0x7C00u)));
+  return (__vector float)(bits | ((x & vec_splats(0x8000u)) << 16));
 }
 
 template <typename T>
@@ -89,14 +97,6 @@ FORCE_INLINE void load_row<c10::BFloat16>(const c10::BFloat16* src, float* dst,
   }
 }
 
-FORCE_INLINE float dot(const float* a, const float* b, int64_t D) {
-  vec_op::FP32Vec16 sum(0.0f);
-  for (int64_t d = 0; d < D; d += 16) {
-    sum = sum + vec_op::FP32Vec16(a + d) * vec_op::FP32Vec16(b + d);
-  }
-  return sum.reduce_sum();
-}
-
 struct Layout {
   int64_t q_tok, q_head, o_tok, o_head;
   int64_t c_page, c_tok, c_head;
@@ -105,6 +105,67 @@ struct Layout {
   float scale;
   int64_t window;
 };
+
+// Scores of ``nr`` query rows (D apart from ``q``) against keys [a, b) of a
+// key block held as rows ``kb`` [kKeyBlock, D].
+FORCE_INLINE void scores_by_key(const float* q, const float* kb, int64_t nr,
+                                int64_t D, int64_t a, int64_t b,
+                                float (*s)[kKeyBlock]) {
+  for (int64_t j = a; j < b; ++j) {
+    vec_op::FP32Vec16 sum[kRowBlock];
+    for (int64_t g = 0; g < nr; ++g) {
+      sum[g] = vec_op::FP32Vec16(0.0f);
+    }
+    for (int64_t d = 0; d < D; d += 16) {
+      const vec_op::FP32Vec16 k(kb + j * D + d);
+      for (int64_t g = 0; g < nr; ++g) {
+        sum[g] = sum[g] + vec_op::FP32Vec16(q + g * D + d) * k;
+      }
+    }
+    for (int64_t g = 0; g < nr; ++g) {
+      s[g][j] = sum[g].reduce_sum();
+    }
+  }
+}
+
+// The same against a block transposed to ``kt`` [D, kKeyBlock]: every key at
+// once, one broadcast multiply-add per dimension.
+FORCE_INLINE void scores_transposed(const float* q, const float* kt, int64_t nr,
+                                    int64_t D, float (*s)[kKeyBlock]) {
+  vec_op::FP32Vec16 sum[kRowBlock];
+  for (int64_t g = 0; g < nr; ++g) {
+    sum[g] = vec_op::FP32Vec16(0.0f);
+  }
+  for (int64_t d = 0; d < D; ++d) {
+    const vec_op::FP32Vec16 k(kt + d * kKeyBlock);
+    for (int64_t g = 0; g < nr; ++g) {
+      sum[g] = sum[g] + vec_op::FP32Vec16(q[g * D + d]) * k;
+    }
+  }
+  for (int64_t g = 0; g < nr; ++g) {
+    sum[g].save(s[g]);
+  }
+}
+
+// kb [kKeyBlock, D] to kt [D, kKeyBlock], four keys by four dimensions at a time.
+FORCE_INLINE void transpose_block(const float* kb, float* kt, int64_t D) {
+  for (int64_t j = 0; j < kKeyBlock; j += 4) {
+    for (int64_t d = 0; d < D; d += 4) {
+      const __vector float r0 = vec_xl(0, kb + j * D + d);
+      const __vector float r1 = vec_xl(0, kb + (j + 1) * D + d);
+      const __vector float r2 = vec_xl(0, kb + (j + 2) * D + d);
+      const __vector float r3 = vec_xl(0, kb + (j + 3) * D + d);
+      const __vector float t0 = vec_mergeh(r0, r2);
+      const __vector float t1 = vec_mergeh(r1, r3);
+      const __vector float t2 = vec_mergel(r0, r2);
+      const __vector float t3 = vec_mergel(r1, r3);
+      vec_xst(vec_mergeh(t0, t1), 0, kt + d * kKeyBlock + j);
+      vec_xst(vec_mergel(t0, t1), 0, kt + (d + 1) * kKeyBlock + j);
+      vec_xst(vec_mergeh(t2, t3), 0, kt + (d + 2) * kKeyBlock + j);
+      vec_xst(vec_mergel(t2, t3), 0, kt + (d + 3) * kKeyBlock + j);
+    }
+  }
+}
 
 // Attention for the query span [q_start, q_start + qlen) of one request against
 // KV head ``kvh``. Query token i sits at position seq_len - qlen + i and sees
@@ -118,20 +179,24 @@ void attend(const T* q, T* out, const T* k_cache, const T* v_cache,
             int64_t t_end, float* part) {
   const int64_t G = L.G, D = L.D;
   const int64_t R = qlen * G;
+  const bool transposed = R >= kTransposeRows;
   thread_local std::vector<float> buf;
-  buf.resize(2 * R * D + 2 * kKeyBlock * D + 2 * R);
+  buf.resize(2 * R * D + 3 * kKeyBlock * D + 2 * R);
   float* qf = buf.data();
   float* acc = qf + R * D;
   float* kb = acc + R * D;
   float* vb = kb + kKeyBlock * D;
-  float* m = vb + kKeyBlock * D;
+  float* kt = vb + kKeyBlock * D;
+  float* m = kt + kKeyBlock * D;
   float* l = m + R;
 
+  const vec_op::FP32Vec16 scale(L.scale);
   for (int64_t r = 0; r < R; ++r) {
     const int64_t i = r / G, h = kvh * G + r % G;
-    const T* src = q + (q_start + i) * L.q_tok + h * L.q_head;
-    for (int64_t d = 0; d < D; ++d) {
-      qf[r * D + d] = static_cast<float>(src[d]) * L.scale;
+    float* qr = qf + r * D;
+    load_row(q + (q_start + i) * L.q_tok + h * L.q_head, qr, D);
+    for (int64_t d = 0; d < D; d += 16) {
+      (vec_op::FP32Vec16(qr + d) * scale).save(qr + d);
     }
     m[r] = -std::numeric_limits<float>::infinity();
     l[r] = 0.0f;
@@ -144,8 +209,13 @@ void attend(const T* q, T* out, const T* k_cache, const T* v_cache,
     return L.window > 0 ? std::max<int64_t>(0, row_end(i) - L.window) : 0;
   };
 
-  alignas(64) float s[kKeyBlock];
-  alignas(64) float p[kKeyBlock];
+  // Zeroed so lanes a row never scores stay finite under the mask below.
+  alignas(64) float s[kRowBlock][kKeyBlock] = {};
+  alignas(64) float p[kRowBlock][kKeyBlock];
+  // Lanes outside a token's keys: -inf added to the scores, 0 times the weights.
+  alignas(64) float bias[kKeyBlock];
+  alignas(64) float keep[kKeyBlock];
+  float alpha[kRowBlock];
   const int64_t t_stop = std::min(t_end, seq_len);
   for (int64_t t0 = std::max(row_lo(0), t_begin); t0 < t_stop; t0 += kKeyBlock) {
     const int64_t n = std::min(kKeyBlock, t_stop - t0);
@@ -156,40 +226,64 @@ void attend(const T* q, T* out, const T* k_cache, const T* v_cache,
       load_row(k_cache + off, kb + j * D, D);
       load_row(v_cache + off, vb + j * D, D);
     }
-    for (int64_t r = 0; r < R; ++r) {
-      const int64_t i = r / G;
+    if (transposed) {
+      std::fill(kb + n * D, kb + kKeyBlock * D, 0.0f);
+      transpose_block(kb, kt, D);
+    }
+    for (int64_t i = 0; i < qlen; ++i) {
       const int64_t a = std::max(row_lo(i), t0) - t0;
       const int64_t b = std::min(row_end(i), t0 + n) - t0;
       if (a >= b) {
         continue;
       }
-      const float* qr = qf + r * D;
-      float block_max = -std::numeric_limits<float>::infinity();
-      for (int64_t j = 0; j < kKeyBlock; ++j) {
-        s[j] = (j >= a && j < b) ? dot(qr, kb + j * D, D)
-                                 : -std::numeric_limits<float>::infinity();
-        block_max = std::max(block_max, s[j]);
-      }
-      const float m_new = std::max(m[r], block_max);
-      const float alpha = std::exp(m[r] - m_new);
-      (vec_op::FP32Vec16(s) - vec_op::FP32Vec16(m_new)).exp().save(p);
-      float p_sum = 0.0f;
-      for (int64_t j = 0; j < kKeyBlock; ++j) {
-        if (j < a || j >= b) {
-          p[j] = 0.0f;
+      const bool masked = a > 0 || b < kKeyBlock;
+      if (masked) {
+        for (int64_t j = 0; j < kKeyBlock; ++j) {
+          const bool in = j >= a && j < b;
+          bias[j] = in ? 0.0f : -std::numeric_limits<float>::infinity();
+          keep[j] = in ? 1.0f : 0.0f;
         }
-        p_sum += p[j];
       }
-      l[r] = l[r] * alpha + p_sum;
-      m[r] = m_new;
-      float* ar = acc + r * D;
-      const vec_op::FP32Vec16 va(alpha);
-      for (int64_t d = 0; d < D; d += 16) {
-        vec_op::FP32Vec16 x = vec_op::FP32Vec16(ar + d) * va;
-        for (int64_t j = a; j < b; ++j) {
-          x = x + vec_op::FP32Vec16(p[j]) * vec_op::FP32Vec16(vb + j * D + d);
+      for (int64_t g0 = 0; g0 < G; g0 += kRowBlock) {
+        const int64_t nr = std::min(kRowBlock, G - g0);
+        const int64_t r0 = i * G + g0;
+        if (transposed) {
+          scores_transposed(qf + r0 * D, kt, nr, D, s);
+        } else {
+          scores_by_key(qf + r0 * D, kb, nr, D, a, b, s);
         }
-        x.save(ar + d);
+        for (int64_t g = 0; g < nr; ++g) {
+          const int64_t r = r0 + g;
+          vec_op::FP32Vec16 sv(s[g]);
+          if (masked) {
+            sv = sv + vec_op::FP32Vec16(bias);
+          }
+          const float m_new = std::max(m[r], sv.reduce_max());
+          alpha[g] = std::exp(m[r] - m_new);
+          // exp clamps its input, so a masked lane is finite before the zeroing.
+          vec_op::FP32Vec16 pv = (sv - vec_op::FP32Vec16(m_new)).exp();
+          if (masked) {
+            pv = pv * vec_op::FP32Vec16(keep);
+          }
+          pv.save(p[g]);
+          l[r] = l[r] * alpha[g] + pv.reduce_sum();
+          m[r] = m_new;
+        }
+        for (int64_t d = 0; d < D; d += 16) {
+          vec_op::FP32Vec16 x[kRowBlock];
+          for (int64_t g = 0; g < nr; ++g) {
+            x[g] = vec_op::FP32Vec16(acc + (r0 + g) * D + d) * vec_op::FP32Vec16(alpha[g]);
+          }
+          for (int64_t j = a; j < b; ++j) {
+            const vec_op::FP32Vec16 v(vb + j * D + d);
+            for (int64_t g = 0; g < nr; ++g) {
+              x[g] = x[g] + vec_op::FP32Vec16(p[g][j]) * v;
+            }
+          }
+          for (int64_t g = 0; g < nr; ++g) {
+            x[g].save(acc + (r0 + g) * D + d);
+          }
+        }
       }
     }
   }
@@ -235,8 +329,10 @@ void merge_parts(T* out, const float* parts, int64_t splits, int64_t q_start,
         }
         const float w = std::exp(pr[0] - m);
         l += pr[1] * w;
-        for (int64_t d = 0; d < D; ++d) {
-          acc[d] += pr[2 + d] * w;
+        const vec_op::FP32Vec16 wv(w);
+        for (int64_t d = 0; d < D; d += 16) {
+          (vec_op::FP32Vec16(acc.data() + d) + vec_op::FP32Vec16(pr + 2 + d) * wv)
+              .save(acc.data() + d);
         }
       }
     }
@@ -304,10 +400,14 @@ void host_paged_attention(at::Tensor& out, const at::Tensor& query,
                  sliding_window};
 
   // Split each (request, KV head) along the keys so there are about two
-  // items per thread, but never below kMinSplitKeys keys per item.
+  // items per thread, but never below kMinSplitKeys keys per item. A span of
+  // more than kQueryTokens tokens (a prompt chunk) is split along the queries
+  // instead, which needs no merge.
   constexpr int64_t kMinSplitKeys = 256;
+  constexpr int64_t kQueryTokens = 16;
   struct Item {
     int64_t req, kvh, group, split, t_begin, t_end;  // group -1: not split
+    int64_t i_begin, i_end;                          // query tokens
   };
   struct Group {
     int64_t req, kvh, splits, part_offset;
@@ -338,6 +438,14 @@ void host_paged_attention(at::Tensor& out, const at::Tensor& query,
       continue;
     }
     const int64_t len = lens[req];
+    if (qlen > kQueryTokens) {
+      for (int64_t h = 0; h < KV; ++h) {
+        for (int64_t i0 = 0; i0 < qlen; i0 += kQueryTokens) {
+          items.push_back({req, h, -1, 0, 0, len, i0, std::min(qlen, i0 + kQueryTokens)});
+        }
+      }
+      continue;
+    }
     const int64_t splits = std::max<int64_t>(1, (len + per_item - 1) / per_item);
     const int64_t span = ((len + splits - 1) / splits + kKeyBlock - 1) / kKeyBlock * kKeyBlock;
     for (int64_t h = 0; h < KV; ++h) {
@@ -346,7 +454,7 @@ void host_paged_attention(at::Tensor& out, const at::Tensor& query,
       }
       for (int64_t sp = 0; sp < splits; ++sp) {
         items.push_back({req, h, splits > 1 ? static_cast<int64_t>(groups.size()) - 1 : -1,
-                         sp, sp * span, std::min(len, (sp + 1) * span)});
+                         sp, sp * span, std::min(len, (sp + 1) * span), 0, qlen});
       }
       if (splits > 1) {
         part_floats += splits * qlen * L.G * (D + 2);
@@ -370,8 +478,10 @@ void host_paged_attention(at::Tensor& out, const at::Tensor& query,
           part = parts.data() + groups[it.group].part_offset +
                  it.split * qlen * L.G * (D + 2);
         }
-        attend<T>(q, o, kc, vc, bt + it.req * L.bt_stride, qsl[it.req], qlen,
-                  lens[it.req], it.kvh, L, it.t_begin, it.t_end, part);
+        // Tokens [i_begin, i_end) of the span see the keys of a span ending at i_end.
+        attend<T>(q, o, kc, vc, bt + it.req * L.bt_stride, qsl[it.req] + it.i_begin,
+                  it.i_end - it.i_begin, lens[it.req] - (qlen - it.i_end), it.kvh, L,
+                  it.t_begin, it.t_end, part);
       }
     });
     if (groups.empty()) {
