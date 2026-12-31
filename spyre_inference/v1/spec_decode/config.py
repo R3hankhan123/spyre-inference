@@ -19,10 +19,16 @@ MAX_DFLASH_BATCH_SIZE = 4
 # DFlash's config), so this list, not the method check, is what refuses them.
 SUPPORTED_DRAFTS = frozenset({"DFlashDraftModel", "Qwen3XPressModel", "DFlashQwen3XPressModel"})
 MAX_NNPA_DRAFT_BATCH_SIZE = 32
+# A standalone draft model, or an EAGLE3 head on the target's auxiliary hidden states.
+NNPA_DRAFT_METHODS = ("draft_model", "eagle3")
 
 
 def _draft_device(config) -> str | None:
     return (getattr(config, "additional_config", None) or {}).get("draft_device")
+
+
+def draft_on_nnpa(config) -> bool:
+    return _draft_device(config) == "nnpa"
 
 
 def draft_attention_on_nnpa(config) -> bool:
@@ -159,7 +165,7 @@ def validate_dflash_config(config) -> None:
 
 
 def validate_nnpa_draft_config(config) -> None:
-    """Validate the standalone AR draft model when it is routed to NNPA."""
+    """Validate the standalone AR draft model or EAGLE3 head when it is routed to NNPA."""
     draft_device = _draft_device(config)
     draft_attention = (getattr(config, "additional_config", None) or {}).get("draft_attention")
     if draft_attention not in (None, "cpu", "nnpa"):
@@ -177,8 +183,11 @@ def validate_nnpa_draft_config(config) -> None:
     spec = config.speculative_config
     if spec is None:
         raise ValueError("additional_config['draft_device'] requires --speculative-config")
-    if spec.method != "draft_model":
-        raise ValueError("additional_config['draft_device'] supports only method='draft_model'")
+    if spec.method not in NNPA_DRAFT_METHODS:
+        raise ValueError(
+            f"additional_config['draft_device'] supports only method in {NNPA_DRAFT_METHODS}, "
+            f"got {spec.method!r}"
+        )
     draft = spec.draft_model_config
     if draft is None:
         raise ValueError("additional_config['draft_device'] requires a draft model")
@@ -206,6 +215,15 @@ def validate_nnpa_draft_config(config) -> None:
         raise ValueError("additional_config['draft_device'] supports text-only models")
     if spec.num_speculative_tokens is None or spec.num_speculative_tokens < 1:
         raise ValueError("additional_config['draft_device'] requires num_speculative_tokens >= 1")
+    if spec.method == "eagle3":
+        # The head maps its own vocabulary into the target's (d2t) and drafts in the
+        # target's slots, so the vocabulary and budget checks below don't apply.
+        if not spec.uses_aux_hidden_states:
+            raise ValueError("the NNPA EAGLE3 head needs the target's auxiliary hidden states")
+        # The head was built in the target's dtype before the platform forced float16, and
+        # it concatenates its embeddings with the target's float16 hidden states.
+        draft.dtype = config.model_config.dtype
+        return
 
     minimum_budget = config.scheduler_config.max_num_seqs * (spec.num_speculative_tokens + 2)
     if config.scheduler_config.max_num_batched_tokens < minimum_budget:

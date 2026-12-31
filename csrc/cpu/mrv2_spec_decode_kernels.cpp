@@ -771,6 +771,115 @@ void mrv2_prepare_dflash_inputs(
   }
 }
 
+// ---------------------------------------------- target_dependent_ar/speculator.py
+
+void mrv2_tdar_prepare_prefill_inputs(
+    std::vector<int64_t> grid, const torch::Tensor& last_token_indices_ptr,
+    const torch::Tensor& draft_current_step_ptr, const torch::Tensor& draft_input_ids_ptr,
+    const torch::Tensor& draft_positions_ptr, const torch::Tensor& draft_query_start_loc_ptr,
+    const torch::Tensor& draft_seq_lens_ptr, const torch::Tensor& target_input_ids_ptr,
+    const torch::Tensor& target_positions_ptr, const torch::Tensor& idx_mapping_ptr,
+    const torch::Tensor& last_sampled_ptr, const torch::Tensor& next_prefill_tokens_ptr,
+    const torch::Tensor& num_sampled_ptr, const torch::Tensor& num_rejected_ptr,
+    const torch::Tensor& query_start_loc_ptr, const torch::Tensor& seq_lens_ptr,
+    int64_t max_num_reqs, int64_t BLOCK_SIZE) {
+  const Ints last_tok(last_token_indices_ptr), step(draft_current_step_ptr),
+      ids(draft_input_ids_ptr), pos(draft_positions_ptr), qsl_out(draft_query_start_loc_ptr),
+      seq_lens_out(draft_seq_lens_ptr), target_ids(target_input_ids_ptr),
+      target_pos(target_positions_ptr), idx(idx_mapping_ptr), last_sampled(last_sampled_ptr),
+      next_prefill(next_prefill_tokens_ptr), num_sampled(num_sampled_ptr),
+      num_rejected(num_rejected_ptr), qsl(query_start_loc_ptr), seq_lens(seq_lens_ptr);
+  const int64_t num_reqs = grid[0];
+  for (int64_t req = 0; req < num_reqs; ++req) {
+    const int64_t state = idx[req];
+    const int64_t start = qsl[req], end = qsl[req + 1];
+    // The query without its rejected drafts.
+    const int64_t query_len = end - start - num_rejected[req];
+    // Chunked prefill has sampled nothing yet; it reads the next prompt token.
+    const int64_t next_token = num_sampled[req] > 0
+                                   ? static_cast<int32_t>(last_sampled[state])
+                                   : next_prefill[state];
+    for (int64_t i = 1; i < query_len; ++i) ids.set(start + i - 1, target_ids[start + i]);
+    const int64_t last = start + query_len - 1;
+    last_tok.set(req, last);
+    ids.set(last, next_token);
+    for (int64_t i = 0; i < query_len; ++i) pos.set(start + i, target_pos[start + i]);
+    qsl_out.set(req, start);
+    seq_lens_out.set(req, seq_lens[req]);
+    if (req == num_reqs - 1) {
+      step.set(0, 0);
+      for (int64_t i = num_reqs; i <= max_num_reqs; ++i) qsl_out.set(i, end);
+      for (int64_t i = num_reqs; i < max_num_reqs; ++i) {
+        seq_lens_out.set(i, 0);
+        last_tok.set(i, 0);
+      }
+    }
+  }
+}
+
+void mrv2_tdar_prepare_decode_inputs(
+    std::vector<int64_t> grid, const torch::Tensor& draft_tokens_ptr,
+    int64_t draft_tokens_stride, const torch::Tensor& target_seq_lens_ptr,
+    const torch::Tensor& num_rejected_ptr, const torch::Tensor& input_ids_ptr,
+    const torch::Tensor& positions_ptr, const torch::Tensor& sample_src_positions_ptr,
+    const torch::Tensor& query_start_loc_ptr, const torch::Tensor& seq_lens_ptr,
+    int64_t max_model_len, int64_t max_num_reqs, int64_t BLOCK_SIZE,
+    bool ADVANCE_DRAFT_POSITIONS) {
+  const Ints draft(draft_tokens_ptr), target_seq_lens(target_seq_lens_ptr),
+      num_rejected(num_rejected_ptr), ids(input_ids_ptr), pos(positions_ptr),
+      sample_pos(sample_src_positions_ptr), qsl(query_start_loc_ptr), seq_lens(seq_lens_ptr);
+  // The grid's last program pads; the others are one request each.
+  const int64_t num_reqs = grid[0] - 1;
+  for (int64_t req = 0; req < num_reqs; ++req) {
+    ids.set(req, draft[req * draft_tokens_stride]);
+    sample_pos.set(req, sample_pos[req] + 1);
+    int64_t seq_len = target_seq_lens[req] - num_rejected[req];
+    if (ADVANCE_DRAFT_POSITIONS) {
+      pos.set(req, std::min(pos[req] + 1, max_model_len - 1));
+      seq_len = std::min(seq_len + 1, max_model_len);
+    }
+    seq_lens.set(req, seq_len);
+  }
+  for (int64_t i = 0; i <= max_num_reqs; ++i) qsl.set(i, std::min(i, num_reqs));
+  for (int64_t i = num_reqs; i < max_num_reqs; ++i) seq_lens.set(i, 0);
+}
+
+void mrv2_tdar_update_draft_inputs(
+    std::vector<int64_t> grid, const torch::Tensor& output_draft_tokens_ptr,
+    int64_t output_draft_tokens_stride, const torch::Tensor& next_input_hidden_states_ptr,
+    int64_t next_input_hidden_states_stride, const torch::Tensor& input_ids_ptr,
+    const torch::Tensor& positions_ptr, const torch::Tensor& sample_src_positions_ptr,
+    const torch::Tensor& seq_lens_ptr, const torch::Tensor& draft_tokens_ptr,
+    const torch::Tensor& current_draft_step_ptr, const torch::Tensor& hidden_states_ptr,
+    int64_t hidden_states_stride, int64_t hidden_size, const torch::Tensor& max_model_len_ptr,
+    int64_t num_speculative_steps, int64_t BLOCK_SIZE, bool ADVANCE_DRAFT_POSITIONS) {
+  const Ints out(output_draft_tokens_ptr), ids(input_ids_ptr), pos(positions_ptr),
+      sample_pos(sample_src_positions_ptr), seq_lens(seq_lens_ptr), draft(draft_tokens_ptr),
+      step_t(current_draft_step_ptr), max_len_t(max_model_len_ptr);
+  const int64_t num_reqs = grid[0];
+  const int64_t step = step_t[0];
+  for (int64_t req = 0; req < num_reqs; ++req)
+    out.set(req * output_draft_tokens_stride + step, draft[req]);
+  // The final step only records its tokens.
+  if (step >= num_speculative_steps - 1 || num_reqs == 0) return;
+  const int64_t max_model_len = max_len_t[0];
+  for (int64_t req = 0; req < num_reqs; ++req) {
+    sample_pos.set(req, sample_pos[req] + 1);
+    ids.set(req, draft[req]);
+    if (ADVANCE_DRAFT_POSITIONS) {
+      pos.set(req, std::min(pos[req] + 1, max_model_len - 1));
+      seq_lens.set(req, std::min(seq_lens[req] + 1, max_model_len));
+    }
+  }
+  // Rows through their own strides; copy_ also casts if the model returned another dtype.
+  const auto rows = [&](const torch::Tensor& t, int64_t stride) {
+    return torch::from_blob(t.data_ptr(), {num_reqs, hidden_size}, {stride, 1},
+                            t.options());
+  };
+  rows(next_input_hidden_states_ptr, next_input_hidden_states_stride)
+      .copy_(rows(hidden_states_ptr, hidden_states_stride));
+}
+
 // --------------------------------------------------------- suffix/speculator.py
 
 // Rows below this many history tokens in total scan on one thread: a passive OpenMP team
@@ -1072,6 +1181,12 @@ TORCH_LIBRARY_FRAGMENT(_spyre_C, ops) {
   ops.impl("mrv2_insert_resampled", torch::kCPU, &mrv2_insert_resampled);
   ops.def("mrv2_prepare_dflash_inputs(int[] grid, Tensor out_input_ids_ptr, Tensor out_query_positions_ptr, Tensor out_is_padding_ptr, Tensor out_query_start_loc_ptr, Tensor out_seq_lens_ptr, Tensor out_query_slot_mapping_ptr, Tensor out_context_positions_ptr, Tensor out_context_slot_mapping_ptr, Tensor out_sample_indices_ptr, Tensor out_sample_pos_ptr, Tensor out_sample_idx_mapping_ptr, Tensor out_temperature_ptr, Tensor out_seeds_ptr, Tensor target_positions_ptr, Tensor target_query_start_loc_ptr, Tensor idx_mapping_ptr, Tensor last_sampled_ptr, Tensor next_prefill_tokens_ptr, Tensor num_sampled_ptr, Tensor num_rejected_ptr, Tensor temperature_ptr, Tensor seeds_ptr, Tensor block_table_ptr, int block_table_stride, int parallel_drafting_token_id, int block_size, int block_stride, int num_query_per_req, int num_speculative_steps, int max_num_reqs, int max_num_tokens, int max_model_len, int cp_rank, int num_reqs, bool SAMPLE_FROM_ANCHOR, int PAD_SLOT_ID, int CP_SIZE, int CP_INTERLEAVE, int BLOCK_SIZE, int NUM_PAD_PROGRAMS) -> ()");
   ops.impl("mrv2_prepare_dflash_inputs", torch::kCPU, &mrv2_prepare_dflash_inputs);
+  ops.def("mrv2_tdar_prepare_prefill_inputs(int[] grid, Tensor last_token_indices_ptr, Tensor draft_current_step_ptr, Tensor draft_input_ids_ptr, Tensor draft_positions_ptr, Tensor draft_query_start_loc_ptr, Tensor draft_seq_lens_ptr, Tensor target_input_ids_ptr, Tensor target_positions_ptr, Tensor idx_mapping_ptr, Tensor last_sampled_ptr, Tensor next_prefill_tokens_ptr, Tensor num_sampled_ptr, Tensor num_rejected_ptr, Tensor query_start_loc_ptr, Tensor seq_lens_ptr, int max_num_reqs, int BLOCK_SIZE) -> ()");
+  ops.impl("mrv2_tdar_prepare_prefill_inputs", torch::kCPU, &mrv2_tdar_prepare_prefill_inputs);
+  ops.def("mrv2_tdar_prepare_decode_inputs(int[] grid, Tensor draft_tokens_ptr, int draft_tokens_stride, Tensor target_seq_lens_ptr, Tensor num_rejected_ptr, Tensor input_ids_ptr, Tensor positions_ptr, Tensor sample_src_positions_ptr, Tensor query_start_loc_ptr, Tensor seq_lens_ptr, int max_model_len, int max_num_reqs, int BLOCK_SIZE, bool ADVANCE_DRAFT_POSITIONS) -> ()");
+  ops.impl("mrv2_tdar_prepare_decode_inputs", torch::kCPU, &mrv2_tdar_prepare_decode_inputs);
+  ops.def("mrv2_tdar_update_draft_inputs(int[] grid, Tensor output_draft_tokens_ptr, int output_draft_tokens_stride, Tensor next_input_hidden_states_ptr, int next_input_hidden_states_stride, Tensor input_ids_ptr, Tensor positions_ptr, Tensor sample_src_positions_ptr, Tensor seq_lens_ptr, Tensor draft_tokens_ptr, Tensor current_draft_step_ptr, Tensor hidden_states_ptr, int hidden_states_stride, int hidden_size, Tensor max_model_len_ptr, int num_speculative_steps, int BLOCK_SIZE, bool ADVANCE_DRAFT_POSITIONS) -> ()");
+  ops.impl("mrv2_tdar_update_draft_inputs", torch::kCPU, &mrv2_tdar_update_draft_inputs);
   ops.def("mrv2_suffix_local_scan(int[] grid, Tensor token_ids_ptr, int token_ids_stride, Tensor idx_mapping_ptr, Tensor total_len_ptr, Tensor num_sampled_ptr, Tensor scratch_ptr, int scratch_stride, int Lp1, int MAX_DEPTH, int BLOCK) -> ()");
   ops.impl("mrv2_suffix_local_scan", torch::kCPU, &mrv2_suffix_local_scan);
   ops.def("mrv2_suffix_finalize(int[] grid, Tensor token_ids_ptr, int token_ids_stride, Tensor idx_mapping_ptr, Tensor total_len_ptr, Tensor num_sampled_ptr, Tensor last_sampled_ptr, Tensor scratch_ptr, int scratch_stride, int num_blocks, int Lp1, Tensor? corpus_ptr, int corpus_len, Tensor table_ptr, Tensor drafts_ptr, Tensor num_valid_ptr, Tensor? stats_ptr, Tensor? last_bucket_ptr, Tensor? last_valid_ptr, Tensor? conf_ptr, bool HAS_CORPUS, bool ADAPTIVE, int HASH_MUL, int NUM_BUCKETS, int SLOTS, int MAX_DEPTH, int DEPTH_PO2, int K, int K_PO2, int NB_PO2) -> ()");

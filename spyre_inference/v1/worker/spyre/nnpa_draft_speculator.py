@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MRV2 standalone AR speculator with the draft executed on the host and its
-linears offloaded to the NNPA through zDNN.
+"""MRV2 speculators whose draft runs on the host with its linears offloaded to the
+NNPA through zDNN: a standalone AR draft model, or an EAGLE3 head fed the Spyre
+target's auxiliary hidden states.
 
 The draft is a normal vLLM model loaded on the host. Every module that spyre-
 inference replaces out of tree is retyped to its upstream implementation, the
@@ -27,7 +28,7 @@ from __future__ import annotations
 import contextlib
 import os
 import types
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 
 import torch
 import torch.nn as nn
@@ -42,6 +43,7 @@ from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.models.granite import GraniteDecoderLayer
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 from vllm.v1.worker.gpu.spec_decode.standalone_ar import speculator as standalone_ar
 
 from spyre_inference.custom_ops.nnpa_linear import (
@@ -50,11 +52,15 @@ from spyre_inference.custom_ops.nnpa_linear import (
     host_rope,
     host_scaled_add,
 )
+from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends.host_attn import (
     HostAttentionBackend,
     HostAttentionBackendImpl,
 )
 from spyre_inference.v1.spec_decode.config import draft_attention_on_nnpa
+
+if TYPE_CHECKING:
+    from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
 
 logger = init_logger(__name__)
 
@@ -330,7 +336,11 @@ class _EagerDraftBatchDispatch:
 
     Upstream's speculator always asks a cudagraph manager to size the batch and
     dispatches its prefill/decode through ``dispatch_cg_and_sync_dp``. Spyre has
-    no CUDA graphs, so this returns an eager descriptor and never replays."""
+    no CUDA graphs, so this returns an eager descriptor and never replays.
+    ``num_tokens``, when set, caps the batch: the EAGLE prefill runs on the
+    target's real tokens, not its bucket padding."""
+
+    num_tokens: int | None = None
 
     def dispatch(
         self,
@@ -340,6 +350,8 @@ class _EagerDraftBatchDispatch:
         num_active_loras: int = 0,
         max_query_len: int | None = None,
     ) -> BatchExecutionDescriptor:
+        if self.num_tokens is not None:
+            num_tokens = min(num_tokens, self.num_tokens)
         return BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
             num_tokens=num_tokens,
@@ -359,31 +371,93 @@ class _EagerDraftBatchDispatch:
         raise AssertionError("the Spyre draft does not replay CUDA graphs")
 
 
-class SpyreNnpaDraftSpeculator(standalone_ar.StandaloneARSpeculator):
-    """Standalone AR draft on the host, with its linears on the NNPA."""
+class _HostDraft:
+    """The host-draft half of a speculator: an unsharded draft that runs eagerly on
+    the target's TP rank 0, which broadcasts its tokens to the other ranks."""
+
+    draft_tokens: torch.Tensor
+    vllm_config: VllmConfig
+    speculative_config: Any
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
         _size_host_threads(vllm_config)
-        super().__init__(vllm_config, device)
+        super().__init__(vllm_config, device)  # ty: ignore[too-many-positional-arguments]
         self._tp_group: Any = None
         self._tp_rank = 0
         self._tp_size = 1
         self._tp_src = 0
+
+    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        # Upstream builds CUDA-graph managers here; install eager stubs instead.
+        self.prefill_cudagraph_manager = _EagerDraftBatchDispatch()
+        self.decode_cudagraph_manager = _EagerDraftBatchDispatch()
+
+    def capture(self) -> None:
+        pass
+
+    def _host_vllm_config(self, model_config) -> VllmConfig:
+        """The target's config at TP=1, unquantized, with ``model_config``."""
+        spec = self.speculative_config
+        cache_config = self.vllm_config.cache_config
+        if spec.kv_cache_dtype is not None:
+            cache_config = replace(cache_config, cache_dtype=spec.kv_cache_dtype)
+        draft_parallel = replace(
+            spec.draft_parallel_config,
+            tensor_parallel_size=1,
+            # Re-derived for TP=1; the target's TP>1 default fails validation.
+            dbo_schedule=None,
+            rank=self.vllm_config.parallel_config.rank,
+        )
+        config = replace(
+            self.vllm_config,
+            model_config=model_config,
+            quant_config=None,
+            cache_config=cache_config,
+            parallel_config=draft_parallel,
+        )
+        config.parallel_config.data_parallel_index = (
+            self.vllm_config.parallel_config.data_parallel_index
+        )
+        return config
+
+    def _tp(self) -> tuple[Any, int, int, int]:
+        if self._tp_group is None:
+            from vllm.distributed.parallel_state import get_tp_group
+
+            group = get_tp_group()
+            self._tp_group = group
+            self._tp_rank = group.rank_in_group
+            self._tp_size = group.world_size
+            self._tp_src = group.ranks[0]
+        return self._tp_group, self._tp_rank, self._tp_size, self._tp_src
+
+    def _draft(self, input_batch, *args: Any, **kwargs: Any) -> torch.Tensor:
+        return super().propose(input_batch, *args, **kwargs)
+
+    def propose(self, input_batch, *args: Any, **kwargs: Any) -> torch.Tensor:
+        num_reqs = input_batch.num_reqs
+        tp_group, tp_rank, tp_size, tp_src = self._tp()
+        if tp_size > 1 and tp_rank != 0:
+            out = self.draft_tokens[:num_reqs]
+            torch.distributed.broadcast(out, src=tp_src, group=tp_group.cpu_group)
+            return out
+        out = self._draft(input_batch, *args, **kwargs)
+        if tp_size > 1:
+            torch.distributed.broadcast(out, src=tp_src, group=tp_group.cpu_group)
+        return out
+
+
+class SpyreNnpaDraftSpeculator(_HostDraft, standalone_ar.StandaloneARSpeculator):
+    """Standalone AR draft on the host, with its linears on the NNPA."""
+
+    def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
+        super().__init__(vllm_config, device)
         self._draft_vllm_config: VllmConfig | None = None
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
         assert self._draft_vllm_config is not None
         return self._draft_vllm_config
-
-    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        # Upstream builds CUDA-graph managers here; Spyre runs the draft eagerly,
-        # so install stubs that dispatch an eager batch descriptor instead.
-        self.prefill_cudagraph_manager = _EagerDraftBatchDispatch()  # ty: ignore[invalid-assignment]
-        self.decode_cudagraph_manager = _EagerDraftBatchDispatch()  # ty: ignore[invalid-assignment]
-
-    def capture(self) -> None:
-        pass
 
     def _prefill(self, *args: Any, **kwargs: Any):
         # Upstream looks the kernel up at call time. Patch it only for this
@@ -398,95 +472,112 @@ class SpyreNnpaDraftSpeculator(standalone_ar.StandaloneARSpeculator):
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
     ) -> nn.Module:
-        spec = self.speculative_config
-        assert spec is not None
-        cache_config = self.vllm_config.cache_config
-        if spec.kv_cache_dtype is not None:
-            cache_config = replace(cache_config, cache_dtype=spec.kv_cache_dtype)
-
-        draft_parallel = replace(
-            spec.draft_parallel_config,
-            tensor_parallel_size=1,
-            # Re-derived for TP=1; the target's TP>1 default fails validation.
-            dbo_schedule=None,
-            rank=self.vllm_config.parallel_config.rank,
-        )
-        draft_vllm_config = replace(
-            self.vllm_config,
-            model_config=self.draft_model_config,
-            quant_config=None,
-            cache_config=cache_config,
-            parallel_config=draft_parallel,
-        )
-        draft_vllm_config.parallel_config.data_parallel_index = (
-            self.vllm_config.parallel_config.data_parallel_index
-        )
-        self._draft_vllm_config = draft_vllm_config
+        self._draft_vllm_config = self._host_vllm_config(self.draft_model_config)
 
         from vllm.compilation.backends import set_model_tag
 
         with set_model_tag("draft_model"), _single_tp():
-            model = get_model(vllm_config=draft_vllm_config, prefix="draft_model")
+            model = get_model(vllm_config=self._draft_vllm_config, prefix="draft_model")
         archs = self.draft_model_config.architectures or []
         fold_norms = any("GraniteForCausalLM" in a for a in archs)
         return hostify_draft(model, draft_attention_on_nnpa(self.vllm_config), fold_norms)
 
-    def _tp(self) -> tuple[Any, int, int, int]:
-        if self._tp_group is None:
-            from vllm.distributed.parallel_state import get_tp_group
 
-            group = get_tp_group()
-            self._tp_group = group
-            self._tp_rank = group.rank_in_group
-            self._tp_size = group.world_size
-            self._tp_src = group.ranks[0]
-        return self._tp_group, self._tp_rank, self._tp_size, self._tp_src
+class SpyreNnpaEagleSpeculator(_HostDraft, EagleSpeculator):
+    """EAGLE3 head on the host, with its linears on the NNPA.
 
-    def propose(
+    The Spyre target keeps its auxiliary hidden states on the card; rank 0 copies the
+    real rows to the host, where the head's ``fc`` combines them. The head keeps its
+    own embedding and lm_head: the target's live on Spyre, split across the ranks.
+    """
+
+    model: Eagle3LlamaForCausalLM
+
+    def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
+        super().__init__(vllm_config, device)
+        # The target's attention metadata is Spyre's; the draft layers rebuild theirs
+        # on the host backend's builders.
+        self.can_reuse_target_attn_metadata = False
+
+    def load_draft_model(
+        self, target_model: nn.Module, target_attn_layer_names: set[str]
+    ) -> nn.Module:
+        # The target's model config stays: the head numbers its layers after the target's.
+        config = self._host_vllm_config(self.vllm_config.model_config)
+
+        from vllm.compilation.backends import set_model_tag
+
+        with set_model_tag("eagle_head"), _single_tp():
+            model = get_model(vllm_config=config, model_config=self.draft_model_config)
+        if not getattr(model, "has_own_embed_tokens", False):
+            raise ValueError(
+                f"{self.draft_model_config.model} has no embed_tokens of its own; the NNPA "
+                "EAGLE head cannot share the target's, which lives on Spyre"
+            )
+        return hostify_draft(model, draft_attention_on_nnpa(self.vllm_config))
+
+    def _draft(
         self,
         input_batch,
         attn_metadata: dict[str, Any],
         slot_mappings: dict[str, torch.Tensor],
         last_hidden_states: torch.Tensor,
         aux_hidden_states: list[torch.Tensor] | None,
-        num_sampled: torch.Tensor,
-        num_rejected: torch.Tensor,
-        last_sampled: torch.Tensor,
-        next_prefill_tokens: torch.Tensor,
+        *args: Any,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        rows = input_batch.num_tokens
+        padded = input_batch.num_tokens_after_padding
+        if aux_hidden_states:
+            aux = torch.cat([convert(h, device="cpu")[:rows] for h in aux_hidden_states], -1)
+            self.hidden_states[:rows] = self.model.combine_hidden_states(aux)
+        else:
+            # A dummy batch from a target forward that kept no auxiliary states.
+            self.hidden_states[:rows].zero_()
+        assert isinstance(self.prefill_cudagraph_manager, _EagerDraftBatchDispatch)
+        self.prefill_cudagraph_manager.num_tokens = rows
+        # Already combined: upstream takes last_hidden_states as the head's input.
+        return super()._draft(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            self.hidden_states[:padded],
+            None,
+            *args,
+            **kwargs,
+        )
+
+    def sample_draft(
+        self,
+        hidden_states: torch.Tensor,
+        sample_src_positions: torch.Tensor,
+        idx_mapping: torch.Tensor,
         temperature: torch.Tensor,
         seeds: torch.Tensor,
-        dp_sync_state: Any = None,
-        dummy_run: bool = False,
-        skip_attn_for_dummy_run: bool = False,
-        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
-        is_profile: bool = False,
-        num_speculative_tokens: int | None = None,
+        draft_step: torch.Tensor,
+        draft_logits: Any,
+        spec_step_idx: int = 0,
+        num_steps: int = 1,
     ) -> torch.Tensor:
-        num_reqs = input_batch.num_reqs
-        tp_group, tp_rank, tp_size, tp_src = self._tp()
-        if tp_size > 1 and tp_rank != 0:
-            out = self.draft_tokens[:num_reqs]
-            torch.distributed.broadcast(out, src=tp_src, group=tp_group.cpu_group)
-            return out
-        out = super().propose(
-            input_batch=input_batch,
-            attn_metadata=attn_metadata,
-            slot_mappings=slot_mappings,
-            last_hidden_states=last_hidden_states,
-            aux_hidden_states=aux_hidden_states,
-            num_sampled=num_sampled,
-            num_rejected=num_rejected,
-            last_sampled=last_sampled,
-            next_prefill_tokens=next_prefill_tokens,
-            temperature=temperature,
-            seeds=seeds,
-            dp_sync_state=dp_sync_state,
-            dummy_run=dummy_run,
-            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
-            mm_inputs=mm_inputs,
-            is_profile=is_profile,
-            num_speculative_tokens=num_speculative_tokens,
-        )
-        if tp_size > 1:
-            torch.distributed.broadcast(out, src=tp_src, group=tp_group.cpu_group)
-        return out
+        if (
+            draft_logits is not None
+            or self.draft_watermarker is not None
+            or self.acceptance_estimator is not None
+        ):
+            return super().sample_draft(
+                hidden_states,
+                sample_src_positions,
+                idx_mapping,
+                temperature,
+                seeds,
+                draft_step,
+                draft_logits,
+                spec_step_idx,
+                num_steps,
+            )
+        # Greedy over the draft vocabulary, then into the target's: upstream's
+        # compute_logits scatters every row into a -inf target-vocab tensor first.
+        model = self.model
+        draft_ids = model.logits_processor(model.lm_head, hidden_states).argmax(dim=-1)
+        d2t = model.draft_id_to_target_id
+        return draft_ids if d2t is None else draft_ids + d2t[draft_ids]

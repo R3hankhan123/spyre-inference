@@ -104,6 +104,16 @@ HOST_KERNELS: dict[str, str] = {
     "gpu.spec_decode.standalone_ar.speculator._prepare_prefill_inputs_kernel": (
         "mrv2_prepare_prefill_inputs_spec"
     ),
+    # EAGLE's input prep, for the NNPA EAGLE3 head.
+    "gpu.spec_decode.target_dependent_ar.speculator._prepare_prefill_inputs_kernel": (
+        "mrv2_tdar_prepare_prefill_inputs"
+    ),
+    "gpu.spec_decode.target_dependent_ar.speculator._prepare_decode_inputs_kernel": (
+        "mrv2_tdar_prepare_decode_inputs"
+    ),
+    "gpu.spec_decode.target_dependent_ar.speculator._update_draft_inputs_kernel": (
+        "mrv2_tdar_update_draft_inputs"
+    ),
 }
 
 # Launch sites behind a feature the platform rejects -> that feature.
@@ -427,21 +437,19 @@ def use_triton() -> bool:
 
 
 # Packages of the speculators the platform refuses: the sweep skips their modules, except
-# those swept code imports (DFlash uses eagle.eagle3_utils). standalone_ar is swept: the
-# NNPA draft (--draft-device nnpa) runs it.
+# those swept code imports. standalone_ar, eagle and target_dependent_ar are swept: the
+# NNPA drafts (--draft-device nnpa) run them.
 _REFUSED_SPECULATORS = frozenset(
     {
         "autoregressive",
         "dflash2",
         "dspark",
-        "eagle",
         "extract_hidden_states",
         "gemma4",
         "lilicorr",
         "mtp",
         "multi_module_mtp",
         "ngram",
-        "target_dependent_ar",
     }
 )
 

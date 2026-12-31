@@ -120,9 +120,16 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
     ("feature", "configure"),
     [
         pytest.param(
-            "speculative decoding other than DFlash/XPress, suffix and draft_model",
+            "speculative decoding other than DFlash/XPress, suffix, draft_model and EAGLE3 "
+            "with --draft-device nnpa",
             lambda c: setattr(c, "speculative_config", SimpleNamespace(method="ngram")),
             id="spec-decode-ngram",
+        ),
+        pytest.param(
+            "speculative decoding other than DFlash/XPress, suffix, draft_model and EAGLE3 "
+            "with --draft-device nnpa",
+            lambda c: setattr(c, "speculative_config", SimpleNamespace(method="eagle3")),
+            id="spec-decode-eagle3-on-spyre",
         ),
         pytest.param(
             "adaptive draft verification",
@@ -189,6 +196,17 @@ def test_suffix_decoding_passes_the_v2_feature_check(
     vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
         method="suffix"
     )
+    TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
+
+
+def test_eagle3_on_the_nnpa_passes_the_v2_feature_check(
+    monkeypatch: pytest.MonkeyPatch, vllm_config: VllmConfig
+) -> None:
+    _set_runner(monkeypatch, "v2")
+    vllm_config.speculative_config = SimpleNamespace(  # ty: ignore[invalid-assignment]
+        method="eagle3"
+    )
+    vllm_config.additional_config = {"draft_device": "nnpa"}
     TorchSpyrePlatform._reject_unsupported_v2_features(vllm_config)
 
 
