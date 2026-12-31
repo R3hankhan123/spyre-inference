@@ -899,11 +899,9 @@ class TorchSpyrePlatform(CpuPlatform):
         than at their first, silently wrong, use."""
         parallel_config = vllm_config.parallel_config
         unsupported = {
-            "speculative decoding other than DFlash/XPress and suffix": (
+            "speculative decoding other than DFlash/XPress, suffix and draft_model": (
                 vllm_config.speculative_config is not None
-                and vllm_config.speculative_config.method not in ("dflash", "suffix")
-                and (getattr(vllm_config, "additional_config", None) or {}).get("draft_device")
-                != "nnpa"
+                and vllm_config.speculative_config.method not in ("dflash", "suffix", "draft_model")
             ),
             # The suffix speculator's acceptance-statistics kernel has no host implementation.
             "adaptive draft verification": bool(

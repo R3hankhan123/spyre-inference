@@ -44,7 +44,10 @@ from spyre_inference.v1.worker.spyre import bucketing, kv_cache, load, warmup
 from spyre_inference.v1.worker.spyre.model_wrapper import unwrap_model
 from spyre_inference.v1.worker.spyre.pool import output as pool_output
 from spyre_inference.v1.worker.spyre.pool.pooling_runner import SpyrePoolingRunner
-from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
+from spyre_inference.v1.worker.spyre.spec_decode import (
+    SpyreDFlashSpeculator,
+    SpyreDraftSpeculator,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import GrammarOutput
@@ -72,6 +75,8 @@ class SpyreModelRunnerV2(GPUModelRunner):
             )
 
             self.speculator = SpyreNnpaDraftSpeculator(vllm_config, self.device)
+        elif self.speculator is not None and vllm_config.speculative_config.method == "draft_model":
+            self.speculator = SpyreDraftSpeculator(vllm_config, self.device, device)
         # Filled by initialize_kv_cache; warmup records the attention kernels against them.
         self.spyre_kv_caches: dict[str, Any] = {}
         # Set by load_model.

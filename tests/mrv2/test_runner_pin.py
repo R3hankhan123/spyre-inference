@@ -120,7 +120,7 @@ def test_hybrid_kv_cache_manager_setting_survives_config_init(
     ("feature", "configure"),
     [
         pytest.param(
-            "speculative decoding other than DFlash/XPress and suffix",
+            "speculative decoding other than DFlash/XPress, suffix and draft_model",
             lambda c: setattr(c, "speculative_config", SimpleNamespace(method="ngram")),
             id="spec-decode-ngram",
         ),

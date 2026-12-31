@@ -57,7 +57,10 @@ from spyre_inference.v1.worker.spyre.model_wrapper import (
     warm_greedy_ids,
     warm_sample_row_gathers,
 )
-from spyre_inference.v1.worker.spyre.spec_decode import SpyreDFlashSpeculator
+from spyre_inference.v1.worker.spyre.spec_decode import (
+    SpyreDFlashSpeculator,
+    SpyreDraftSpeculator,
+)
 from spyre_inference.v1.worker.spyre_encoder_graph import SpyreEncoderGraphManager
 from spyre_inference.v1.worker.spyre_shape_bucketer import (
     SpyreShapeBucketer,
@@ -257,8 +260,9 @@ def _record_attention(runner: "SpyreModelRunnerV2") -> None:
             if isinstance(builder, SpyreAttentionMetadataBuilder):
                 builders.update(dict.fromkeys(group.layer_names, builder))
     causal_by_layer = dict.fromkeys(builders, True)
-    # Only DFlash drafts run on Spyre; suffix decoding has no draft model and the
-    # NNPA draft's attention runs on the host.
+    # A draft_model draft on Spyre is causal like the target (the default); DFlash sets
+    # its own. Suffix decoding has no draft model and the NNPA draft's attention runs
+    # on the host.
     if isinstance(runner.speculator, SpyreDFlashSpeculator):
         draft = runner.speculator.model
         causal_by_layer.update(
@@ -400,7 +404,7 @@ def run(runner: "SpyreModelRunnerV2") -> None:
             check.finish()
         if widest is not None:
             greedy = _warm_logits_widths(runner, widest, greedy)
-        if isinstance(runner.speculator, SpyreDFlashSpeculator):
+        if isinstance(runner.speculator, (SpyreDFlashSpeculator, SpyreDraftSpeculator)):
             runner.speculator.warm_draft_batches()
         if runner.pooling_runner is not None and not runner.model_config.enforce_eager:
             _warm_encoder_inline_paths(runner, {c.num_tokens for c in calls})
