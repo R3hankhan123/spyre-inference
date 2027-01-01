@@ -43,7 +43,7 @@ from spyre_inference.models import register_models
 from spyre_inference.platform import _raise_dynamo_recompile_limits
 from spyre_inference.threading_config import apply_in_process_threading
 from spyre_inference.v1.worker import compile_guard
-from spyre_inference.v1.worker.spyre import device_shims, kernels, triton_gate
+from spyre_inference.v1.worker.spyre import device_shims, kernels, step_timing, triton_gate
 from spyre_inference.v1.worker.spyre.model_runner import SpyreModelRunnerV2
 
 logger = init_logger(__name__)
@@ -349,6 +349,8 @@ class SpyreWorkerV2(Worker):
         logger.info("%s", format_compile_cache_line(cache_counts, compile_cache_counts()))
         # Arm right after warm-up, at the level init_device already validated.
         compile_guard.arm(self._compile_guard_level)
+        if envs.SPYRE_STEP_TIMING > 0 and self.rank == 0 and not self.model_runner.is_pooling_model:
+            step_timing.install(self.model_runner, envs.SPYRE_STEP_TIMING)
         # Each gen-2 GC would otherwise rescan the whole static heap, stalling every TP rank.
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
