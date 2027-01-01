@@ -485,8 +485,8 @@ def _select_rows(input_batch: InputBatch, starts: np.ndarray, lens: np.ndarray) 
     """``input_batch`` with only rows ``[starts[i], starts[i] + lens[i])`` of each request.
 
     Every request stays in the batch, possibly with no rows: the block tables are laid
-    out by batch index. ``seq_lens`` stays too, so each span must end where the request's
-    own did, or be empty.
+    out by batch index. ``seq_lens`` stays too: a caller whose span ends before the
+    request's own did must shorten it.
     """
     num_reqs = input_batch.num_reqs
     rows = torch.from_numpy(
@@ -714,24 +714,73 @@ class SpyreNnpaDraftSpeculator(_HostDraft, standalone_ar.StandaloneARSpeculator)
             (time.perf_counter() - start_time) * 1000,
         )
 
-    def _draft(self, input_batch, *args: Any, **kwargs: Any) -> torch.Tensor:
+    def _draft(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        *args: Any,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        """Upstream's propose, fed only the rows the draft has not read.
+
+        Upstream feeds the whole target span again. While drafting, the draft already
+        wrote the KV of a verify span's first token and of every draft but the last, so
+        the last accepted token and the sampled one cover what is missing. A prompt chunk
+        that ``prefill_ahead`` ran needs only the sampled token. Upstream takes at least
+        one row ahead of that token, so both keep their last accepted one.
+        """
         pending, self._ahead = self._ahead, None
+        num_reqs = input_batch.num_reqs
+        ahead = np.zeros(num_reqs, dtype=bool)
         if pending is not None and pending[0] is input_batch:
             ahead = pending[1]
-            num_reqs = input_batch.num_reqs
             if kwargs.get("num_speculative_tokens") == 0 and ahead.all():
                 # No drafts wanted (a non-final chunk), and the KV is already written.
                 return self.draft_tokens[:num_reqs].fill_(-1)
-            starts = input_batch.query_start_loc_np[:num_reqs]
-            ends = input_batch.query_start_loc_np[1 : num_reqs + 1]
-            # Upstream's prefill takes at least one row per request ahead of the sampled
-            # token, so the chunk's last token runs again.
-            input_batch = _select_rows(
-                input_batch,
-                np.where(ahead, ends - 1, starts),
-                np.where(ahead, 1, ends - starts),
+
+        starts = input_batch.query_start_loc_np[:num_reqs]
+        lens = input_batch.query_start_loc_np[1 : num_reqs + 1] - starts
+        drafts = input_batch.num_draft_tokens_per_req
+        verified = np.zeros(num_reqs, dtype=bool)
+        if drafts is not None:
+            # A prefilling row can carry placeholder drafts, which the draft never read.
+            verified = (
+                ~input_batch.is_prefilling_np[:num_reqs]
+                & (drafts[:num_reqs] > 0)
+                & (lens == drafts[:num_reqs] + 1)
             )
-        return super()._draft(input_batch, *args, **kwargs)
+        narrowed = ahead | verified
+        if narrowed.any():
+            dropped = np.where(verified, num_rejected[:num_reqs].numpy(), 0)
+            # The rejected rows leave the batch, so they leave its lengths and counts too.
+            input_batch = dataclasses.replace(
+                _select_rows(
+                    input_batch,
+                    np.where(narrowed, starts + lens - 1 - dropped, starts),
+                    np.where(narrowed, 1, lens),
+                ),
+                seq_lens=input_batch.seq_lens[:num_reqs]
+                - torch.from_numpy(dropped).to(input_batch.seq_lens.dtype),
+            )
+            num_rejected = num_rejected[:num_reqs] - torch.from_numpy(dropped).to(
+                num_rejected.dtype
+            )
+        return super()._draft(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            *args,
+            **kwargs,
+        )
 
     def _prefill(self, *args: Any, **kwargs: Any):
         # Upstream looks the kernel up at call time. Patch it only for this
