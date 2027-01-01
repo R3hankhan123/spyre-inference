@@ -26,11 +26,14 @@ on Spyre.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import os
 import threading
+import time
 import types
 from typing import TYPE_CHECKING, Any, Iterator
 
+import numpy as np
 import torch
 import torch.nn as nn
 from vllm.config import VllmConfig, replace
@@ -46,10 +49,12 @@ from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.models.granite import GraniteDecoderLayer
 from vllm.model_executor.models.llama import LlamaDecoderLayer
 from vllm.v1.attention.backend import AttentionType
+from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 from vllm.v1.worker.gpu.spec_decode.standalone_ar import speculator as standalone_ar
 
+from spyre_inference import envs
 from spyre_inference.custom_ops.nnpa_linear import (
     NnpaLinearMethod,
     host_elementwise_available,
@@ -67,6 +72,7 @@ from spyre_inference.v1.spec_decode.config import draft_attention_on_nnpa
 
 if TYPE_CHECKING:
     from vllm.model_executor.models.llama_eagle3 import Eagle3LlamaForCausalLM
+    from vllm.v1.worker.gpu.input_batch import InputBatch
 
 logger = init_logger(__name__)
 
@@ -400,6 +406,31 @@ def _torch_prepare_prefill_inputs(
     return total_expanded
 
 
+def _select_rows(input_batch: InputBatch, starts: np.ndarray, lens: np.ndarray) -> InputBatch:
+    """``input_batch`` with only rows ``[starts[i], starts[i] + lens[i])`` of each request.
+
+    Every request stays in the batch, possibly with no rows: the block tables are laid
+    out by batch index. ``seq_lens`` stays too, so each span must end where the request's
+    own did, or be empty.
+    """
+    num_reqs = input_batch.num_reqs
+    rows = torch.from_numpy(
+        np.concatenate([np.arange(s, s + n, dtype=np.int64) for s, n in zip(starts, lens)])
+    )
+    query_start_loc = np.zeros(num_reqs + 1, dtype=np.int32)
+    query_start_loc[1:] = np.cumsum(lens)
+    return dataclasses.replace(
+        input_batch,
+        num_scheduled_tokens=lens,
+        num_tokens=len(rows),
+        num_tokens_after_padding=len(rows),
+        query_start_loc=torch.from_numpy(query_start_loc),
+        query_start_loc_np=query_start_loc,
+        input_ids=input_batch.input_ids[rows],
+        positions=input_batch.positions[rows],
+    )
+
+
 class _EagerDraftBatchDispatch:
     """Stand-in for a CUDA-graph manager: the draft runs every step eagerly.
 
@@ -501,6 +532,16 @@ class _HostDraft:
             self._tp_src = group.ranks[0]
         return self._tp_group, self._tp_rank, self._tp_size, self._tp_src
 
+    def _use_draft_threads(self) -> int:
+        """Size the calling thread's OpenMP pool for the draft; returns its previous size.
+
+        OpenMP thread counts are per calling thread, so a draft that runs on another
+        thread than the constructor would keep the worker's small pool."""
+        threads = torch.get_num_threads()
+        if threads != self._draft_threads:
+            torch.set_num_threads(self._draft_threads)
+        return threads
+
     def _draft(self, input_batch, *args: Any, **kwargs: Any) -> torch.Tensor:
         return super().propose(input_batch, *args, **kwargs)
 
@@ -511,9 +552,7 @@ class _HostDraft:
             out = self.draft_tokens[:num_reqs]
             torch.distributed.broadcast(out, src=tp_src, group=tp_group.cpu_group)
             return out
-        # OpenMP thread counts are per calling thread, so a propose that runs on
-        # another thread than the constructor would keep the worker's small pool.
-        threads = torch.get_num_threads()
+        threads = self._use_draft_threads()
         if not self._logged_draft_threads:
             self._logged_draft_threads = True
             logger.info(
@@ -522,8 +561,6 @@ class _HostDraft:
                 threads,
                 self._draft_threads,
             )
-        if threads != self._draft_threads:
-            torch.set_num_threads(self._draft_threads)
         out = self._draft(input_batch, *args, **kwargs)
         if tp_size > 1:
             torch.distributed.broadcast(out, src=tp_src, group=tp_group.cpu_group)
@@ -536,11 +573,90 @@ class SpyreNnpaDraftSpeculator(_HostDraft, standalone_ar.StandaloneARSpeculator)
     def __init__(self, vllm_config: VllmConfig, device: torch.device) -> None:
         super().__init__(vllm_config, device)
         self._draft_vllm_config: VllmConfig | None = None
+        # The batch whose prompt chunks prefill_ahead ran, and which requests those were.
+        self._ahead: tuple[InputBatch, np.ndarray] | None = None
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
         assert self._draft_vllm_config is not None
         return self._draft_vllm_config
+
+    @torch.inference_mode()
+    def prefill_ahead(self, input_batch: InputBatch) -> None:
+        """Run the draft over the batch's prompt chunks while Spyre runs the target.
+
+        The runner calls this once the target's forward is launched and before sampling
+        waits for it. A prompt chunk needs nothing from the target, so only the sampled
+        token is left for ``propose``. Decode rows wait: their drafts are not verified yet.
+        """
+        self._ahead = None
+        if not envs.SPYRE_DRAFT_PREFILL_AHEAD or self._tp()[1] != 0:
+            return
+        num_reqs = input_batch.num_reqs
+        starts = input_batch.query_start_loc_np[:num_reqs]
+        lens = input_batch.query_start_loc_np[1 : num_reqs + 1] - starts
+        # A one-token chunk would only move a forward, not save one.
+        ahead = input_batch.is_prefilling_np[:num_reqs] & (lens > 1)
+        if input_batch.num_draft_tokens_per_req is not None:
+            ahead &= input_batch.num_draft_tokens_per_req[:num_reqs] == 0
+        if not ahead.any():
+            return
+
+        start_time = time.perf_counter()
+        self._use_draft_threads()
+        batch = _select_rows(input_batch, starts, np.where(ahead, lens, 0))
+        # The speculator's own buffers, which _build_attn_metadata reads; propose refills them.
+        self.input_buffers.query_start_loc[: num_reqs + 1] = batch.query_start_loc
+        self.input_buffers.seq_lens[:num_reqs] = batch.seq_lens[:num_reqs]
+        slot_mappings = self.block_tables.compute_slot_mappings(
+            batch.idx_mapping,
+            batch.query_start_loc,
+            batch.positions,
+            batch.num_tokens,
+            out=self.expanded_slot_mappings,
+        )
+        attn_metadata = self._build_attn_metadata(
+            num_reqs=num_reqs,
+            batch_desc=BatchExecutionDescriptor(
+                cg_mode=CUDAGraphMode.NONE, num_tokens=batch.num_tokens, num_reqs=num_reqs
+            ),
+            query_start_loc_np=batch.query_start_loc_np,
+            seq_lens_cpu_upper_bound=batch.seq_lens_cpu_upper_bound,
+            step=0,
+            slot_mappings=slot_mappings,
+        )
+        self._run_model(
+            batch.input_ids,
+            batch.positions,
+            attn_metadata,
+            build_slot_mappings_by_layer(slot_mappings, self.kv_cache_config),
+            None,
+        )
+        self._ahead = (input_batch, ahead)
+        logger.debug(
+            "draft prefill ahead: %d tokens in %.2fms",
+            batch.num_tokens,
+            (time.perf_counter() - start_time) * 1000,
+        )
+
+    def _draft(self, input_batch, *args: Any, **kwargs: Any) -> torch.Tensor:
+        pending, self._ahead = self._ahead, None
+        if pending is not None and pending[0] is input_batch:
+            ahead = pending[1]
+            num_reqs = input_batch.num_reqs
+            if kwargs.get("num_speculative_tokens") == 0 and ahead.all():
+                # No drafts wanted (a non-final chunk), and the KV is already written.
+                return self.draft_tokens[:num_reqs].fill_(-1)
+            starts = input_batch.query_start_loc_np[:num_reqs]
+            ends = input_batch.query_start_loc_np[1 : num_reqs + 1]
+            # Upstream's prefill takes at least one row per request ahead of the sampled
+            # token, so the chunk's last token runs again.
+            input_batch = _select_rows(
+                input_batch,
+                np.where(ahead, ends - 1, starts),
+                np.where(ahead, 1, ends - starts),
+            )
+        return super()._draft(input_batch, *args, **kwargs)
 
     def _prefill(self, *args: Any, **kwargs: Any):
         # Upstream looks the kernel up at call time. Patch it only for this

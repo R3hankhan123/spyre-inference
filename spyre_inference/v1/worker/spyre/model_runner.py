@@ -133,6 +133,14 @@ class SpyreModelRunnerV2(GPUModelRunner):
             )
         super().update_requests(scheduler_output)
 
+    def sample_tokens(self, grammar_output: "GrammarOutput | None"):
+        # execute_model only launched the target; sampling is what waits for it. A host
+        # draft can read the prompt in between.
+        prefill_ahead = getattr(self.speculator, "prefill_ahead", None)
+        if prefill_ahead is not None and self.execute_model_state is not None:
+            prefill_ahead(self.execute_model_state.input_batch)
+        return super().sample_tokens(grammar_output)
+
     def sample(
         self,
         hidden_states: torch.Tensor,
