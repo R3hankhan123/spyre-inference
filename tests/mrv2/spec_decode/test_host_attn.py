@@ -32,6 +32,7 @@ from spyre_inference.v1.attention.backends import host_attn
 from spyre_inference.v1.attention.backends.host_attn import (
     HostAttentionBackendImpl,
     HostAttentionMetadata,
+    select_query_rows,
 )
 
 
@@ -620,3 +621,58 @@ def test_prompt_chunks_route_to_nnpa_and_short_spans_stay_on_host(monkeypatch, c
     assert calls == [host_attn.HOST_KERNEL_MAX_QUERY_TOKENS + 1]
     expected = _paged_reference(query, key_cache, value_cache, block_table, qsl, seq_lens, scale, 0)
     torch.testing.assert_close(output.float(), expected, atol=2e-3, rtol=2e-3)
+
+
+def _rows_case():
+    # A decode, a 4-token verify span and a 20-token prompt chunk, across 4-slot pages.
+    torch.manual_seed(0)
+    num_heads, num_kv_heads, head_size, block_size = 4, 2, 16, 4
+    query_lens, seq_lens = [1, 4, 20], [7, 7, 26]
+    qsl, key_cache, value_cache, block_table = _paged_case(
+        query_lens, seq_lens, num_heads, num_kv_heads, head_size, block_size
+    )
+    key_cache, value_cache = key_cache.float(), value_cache.float()
+    num_tokens = qsl[-1]
+    # Each token's slot: page of its position in its request's block table.
+    slots = []
+    for req, (n, seq_len) in enumerate(zip(query_lens, seq_lens)):
+        for pos in range(seq_len - n, seq_len):
+            slots.append(int(block_table[req, pos // block_size]) * block_size + pos % block_size)
+    metadata = HostAttentionMetadata(
+        num_actual_tokens=num_tokens,
+        query_start_loc=torch.tensor(qsl, dtype=torch.int32),
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int32),
+        block_table=block_table,
+        slot_mapping=torch.tensor(slots, dtype=torch.int64),
+        max_query_len=max(query_lens),
+    )
+    impl = HostAttentionBackendImpl(
+        num_heads=num_heads,
+        head_size=head_size,
+        scale=head_size**-0.5,
+        num_kv_heads=num_kv_heads,
+    )
+    query = torch.randn(num_tokens, num_heads, head_size)
+    key = torch.randn(num_tokens, num_kv_heads, head_size)
+    value = torch.randn(num_tokens, num_kv_heads, head_size)
+    return impl, metadata, (key_cache, value_cache), query, key, value
+
+
+def test_selected_query_rows_attend_as_in_the_full_forward():
+    # The rows the EAGLE-3 head samples from (each request's last accepted token,
+    # here mid-span too) see exactly the keys they saw in the full batch.
+    impl, metadata, kv_cache, query, key, value = _rows_case()
+    full = torch.zeros_like(query)
+    cache = tuple(c.clone() for c in kv_cache)
+    impl.forward(None, query, key, value, cache, metadata, full)
+
+    rows = torch.tensor([0, 2, 24, 13])
+    narrowed = select_query_rows(metadata, rows)
+    assert narrowed.seq_lens.tolist() == [7, 5, 26, 15]
+    subset = torch.zeros(rows.shape[0], *query.shape[1:])
+    pruned_cache = tuple(c.clone() for c in kv_cache)
+    impl.write_kv(key, value, pruned_cache, metadata)
+    impl.forward(None, query[rows], None, None, pruned_cache, narrowed, subset)
+
+    assert all(torch.equal(a, b) for a, b in zip(pruned_cache, cache))
+    torch.testing.assert_close(subset, full[rows], atol=1e-5, rtol=1e-5)

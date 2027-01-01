@@ -77,6 +77,28 @@ class HostAttentionMetadata:
     causal: bool = True
 
 
+def select_query_rows(metadata: HostAttentionMetadata, rows: torch.Tensor) -> HostAttentionMetadata:
+    """``metadata`` narrowed to the query tokens at ``rows``, each its own one-token
+    span that sees the keys its token saw, for a forward whose KV is already written.
+    """
+    rows = rows.to(torch.int64)
+    num_reqs = metadata.seq_lens.shape[0]
+    qsl = metadata.query_start_loc[: num_reqs + 1].to(torch.int64)
+    req = torch.searchsorted(qsl[1:], rows, right=True)
+    # A span's last token sees seq_len keys; each earlier one sees one fewer.
+    seq_lens = metadata.seq_lens.to(torch.int64)[req] - (qsl[req + 1] - 1 - rows)
+    n = rows.shape[0]
+    return HostAttentionMetadata(
+        num_actual_tokens=n,
+        query_start_loc=torch.arange(n + 1, dtype=torch.int32),
+        seq_lens=seq_lens.to(torch.int32),
+        block_table=metadata.block_table.index_select(0, req),
+        slot_mapping=torch.full((n,), -1, dtype=torch.int64),
+        max_query_len=1,
+        causal=metadata.causal,
+    )
+
+
 class HostAttentionMetadataBuilder(AttentionMetadataBuilder[HostAttentionMetadata]):
     def __init__(
         self,
@@ -385,6 +407,28 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
         )
         output[index] = attended.view(num_rows, self.num_heads, self.head_size).to(output.dtype)
 
+    def write_kv(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: HostAttentionMetadata,
+    ) -> None:
+        key_cache, value_cache = kv_cache
+        num_tokens = attn_metadata.num_actual_tokens
+        slots = attn_metadata.slot_mapping[:num_tokens].long()
+        valid = slots >= 0
+        if not valid.any():
+            return
+        key = key.reshape(-1, self.num_kv_heads, self.head_size)[:num_tokens]
+        value = value.reshape(-1, self.num_kv_heads, self.head_size)[:num_tokens]
+        key_cache.view(-1, self.num_kv_heads, self.head_size).index_copy_(
+            0, slots[valid], key[valid].to(key_cache.dtype)
+        )
+        value_cache.view(-1, self.num_kv_heads, self.head_size).index_copy_(
+            0, slots[valid], value[valid].to(value_cache.dtype)
+        )
+
     def forward(
         self,
         layer,
@@ -403,17 +447,8 @@ class HostAttentionBackendImpl(AttentionImpl[HostAttentionMetadata]):
             raise NotImplementedError("Host attention does not fuse output quantization")
 
         key_cache, value_cache = kv_cache
-        num_tokens = attn_metadata.num_actual_tokens
         if key is not None and value is not None:
-            slots = attn_metadata.slot_mapping[:num_tokens].long()
-            valid = slots >= 0
-            if valid.any():
-                key_cache.view(-1, self.num_kv_heads, self.head_size).index_copy_(
-                    0, slots[valid], key[:num_tokens][valid].to(key_cache.dtype)
-                )
-                value_cache.view(-1, self.num_kv_heads, self.head_size).index_copy_(
-                    0, slots[valid], value[:num_tokens][valid].to(value_cache.dtype)
-                )
+            self.write_kv(key, value, kv_cache, attn_metadata)
 
         qsl = attn_metadata.query_start_loc.cpu().tolist()
         seq_lens = attn_metadata.seq_lens.cpu().tolist()

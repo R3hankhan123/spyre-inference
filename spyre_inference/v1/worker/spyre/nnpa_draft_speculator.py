@@ -31,7 +31,7 @@ import os
 import threading
 import time
 import types
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, cast
 
 import numpy as np
 import torch
@@ -40,7 +40,7 @@ from vllm.config import VllmConfig, replace
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul
-from vllm.model_executor.layers.attention.attention import Attention
+from vllm.model_executor.layers.attention.attention import Attention, get_attention_context
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
@@ -48,6 +48,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.models.granite import GraniteDecoderLayer
 from vllm.model_executor.models.llama import LlamaDecoderLayer
+from vllm.model_executor.models.llama_eagle3 import LlamaDecoderLayer as Eagle3DecoderLayer
 from vllm.v1.attention.backend import AttentionType
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
@@ -67,6 +68,7 @@ from spyre_inference.custom_ops.utils import convert
 from spyre_inference.v1.attention.backends.host_attn import (
     HostAttentionBackend,
     HostAttentionBackendImpl,
+    select_query_rows,
 )
 from spyre_inference.v1.spec_decode.config import draft_attention_on_nnpa
 
@@ -228,6 +230,79 @@ class _ResidualAdd(nn.Module):
     def forward(self, x: torch.Tensor, residual: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         added = host_scaled_add(residual, x, 1.0) if host_elementwise_available() else x + residual
         return added, added
+
+
+def _attend_rows(
+    attn: Attention, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, rows
+) -> torch.Tensor:
+    """KV of every token written, attention for the query tokens at ``rows`` only."""
+    metadata, _, kv_cache, _ = get_attention_context(attn.layer_name)
+    impl = cast(HostAttentionBackendImpl, attn.impl)
+    out = torch.zeros(
+        rows.shape[0], attn.num_heads, attn.head_size, dtype=query.dtype, device=query.device
+    )
+    if metadata is None:
+        return out.flatten(1)
+    impl.write_kv(key, value, kv_cache, metadata)
+    impl.forward(
+        attn,
+        query.reshape(-1, attn.num_heads, attn.head_size),
+        None,
+        None,
+        kv_cache,
+        select_query_rows(metadata, rows),
+        out,
+    )
+    return out.flatten(1)
+
+
+def _row_pruned_eagle3_forward(
+    self: Eagle3DecoderLayer,
+    positions: torch.Tensor,
+    embeds: torch.Tensor,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The one-layer EAGLE-3 head, past its KV write, on ``nnpa_output_rows`` only.
+
+    Every token's KV comes from the layer's input alone, so the other rows feed
+    nothing the speculator reads: it keeps each request's last accepted row.
+    """
+    rows = self.nnpa_output_rows
+    if rows is None:
+        return type(self).forward(self, positions, embeds, hidden_states, residual)
+    embeds = self.input_layernorm(embeds)
+    hidden_states, residual = self._residual_norm(hidden_states=hidden_states)
+    hidden_states = torch.cat([embeds, hidden_states], dim=-1)
+    attn = self.self_attn
+    qkv, _ = attn.qkv_proj(hidden_states)
+    q, k, v = qkv.split([attn.q_size, attn.kv_size, attn.kv_size], dim=-1)
+    q, k = attn.rotary_emb(positions, q, k)
+    out = _attend_rows(attn.attn, q.index_select(0, rows), k, v, rows)
+    hidden_states, _ = attn.o_proj(out)
+    hidden_states, residual = self.post_attention_layernorm(
+        hidden_states, residual.index_select(0, rows)
+    )
+    return self.mlp(hidden_states), residual
+
+
+def _install_row_pruning(model: nn.Module) -> Eagle3DecoderLayer | None:
+    """The head's layer, set up to run past its KV write on selected rows, if the
+    head is one host-attention layer; with more, a later layer's KV would need
+    every row of the one before."""
+    layers = getattr(getattr(model, "model", None), "layers", None)
+    if layers is None or len(layers) != 1:
+        return None
+    layer = layers[0]
+    if (
+        not isinstance(layer, Eagle3DecoderLayer)
+        or layer.layer_idx != 0
+        or not isinstance(getattr(layer.self_attn.attn, "impl", None), HostAttentionBackendImpl)
+    ):
+        return None
+    layer.nnpa_output_rows = None
+    layer.forward = types.MethodType(_row_pruned_eagle3_forward, layer)
+    return layer
 
 
 def _fold_llama_mlp_norms(model: nn.Module) -> None:
@@ -697,6 +772,8 @@ class SpyreNnpaEagleSpeculator(_HostDraft, EagleSpeculator):
         # The target's attention metadata is Spyre's; the draft layers rebuild theirs
         # on the host backend's builders.
         self.can_reuse_target_attn_metadata = False
+        # Set by load_draft_model for a one-layer head.
+        self._pruned_layer: Eagle3DecoderLayer | None = None
 
     def load_draft_model(
         self, target_model: nn.Module, target_attn_layer_names: set[str]
@@ -713,7 +790,65 @@ class SpyreNnpaEagleSpeculator(_HostDraft, EagleSpeculator):
                 f"{self.draft_model_config.model} has no embed_tokens of its own; the NNPA "
                 "EAGLE head cannot share the target's, which lives on Spyre"
             )
-        return hostify_draft(model, draft_attention_on_nnpa(self.vllm_config))
+        model = hostify_draft(model, draft_attention_on_nnpa(self.vllm_config))
+        self._pruned_layer = _install_row_pruning(model)
+        return model
+
+    def _prefill(
+        self,
+        num_reqs: int,
+        num_tokens: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE,
+        mm_inputs: Any = None,
+        skip_sample: bool = False,
+    ) -> None:
+        """Upstream's draft prefill, with the head past its KV write on the rows it
+        samples from: each request's last accepted token, not the whole verify span
+        or prompt chunk."""
+        layer = self._pruned_layer
+        if layer is None or self.pcp_manager is not None:
+            return super()._prefill(
+                num_reqs,
+                num_tokens,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                mm_inputs=mm_inputs,
+                skip_sample=skip_sample,
+            )
+        last_token_indices = self.last_token_indices[:num_reqs].long()
+        positions = self.input_buffers.positions[last_token_indices]
+        sample_src_positions = positions + 1
+        layer.nnpa_output_rows = last_token_indices
+        try:
+            last_hidden_states, hidden_states = self._run_model(
+                num_tokens,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp=num_tokens_across_dp,
+                cudagraph_runtime_mode=cudagraph_runtime_mode,
+                mm_inputs=mm_inputs,
+            )
+        finally:
+            layer.nnpa_output_rows = None
+        if skip_sample:
+            return
+        self.draft_tokens[:num_reqs, 0] = self.sample_draft(
+            last_hidden_states,
+            sample_src_positions,
+            self.idx_mapping[:num_reqs],
+            self.temperature,
+            self.seeds,
+            self.current_draft_step,
+            self.draft_logits,
+        )
+        self.hidden_states[:num_reqs] = hidden_states
+        self.input_buffers.positions[:num_reqs] = positions
+        self.sample_src_positions[:num_reqs] = sample_src_positions
 
     def _draft(
         self,
